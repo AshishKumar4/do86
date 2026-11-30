@@ -15,8 +15,11 @@ import seabios from "./seabios.bin";
 import vgabios from "./vgabios.bin";
 import v86Wasm from "./v86.wasm";
 
-/** Guest RAM that stays in the memory of the isolate. The rest of it is paged from the store. */
-const RAM_POOL_BYTES = 128 * 1024 * 1024;
+/**
+ * Guest RAM that stays in the memory of the isolate. The rest of it is paged from the store.
+ * With 96 MiB and with 128 MiB, large guests ended as `exceededMemory` (measured on staging).
+ */
+const RAM_POOL_BYTES = 64 * 1024 * 1024;
 
 /** A turn runs the guest for about this long before other events get their chance. */
 const TURN_MS = 6;
@@ -288,7 +291,9 @@ export class Machine {
 
     if (this.store.unsyncedBytes >= SYNC_BYTES) {
       // Evicted memory and disk writes: the guest waits until the storage has taken them
+      this.clock.interrupted();
       void this.store.sync().then(() => {
+        this.clock.interrupted();
         this.cpu.ram_writes_synced();
         this.continue();
       });
@@ -372,6 +377,7 @@ export class Machine {
       case "ack":
       case "refresh":
       case "stats":
+      case "alive":
         break;
     }
   }
@@ -390,6 +396,7 @@ export class Machine {
     if (this.state !== "running") return;
     this.saving = this.save(poweredOff).finally(() => {
       this.saving = null;
+      this.clock.interrupted();
       if (this.state !== "saving") return;
       this.state = "running";
       this.events.status("running", this.spec.name);
@@ -402,6 +409,7 @@ export class Machine {
 
   private async save(poweredOff: boolean): Promise<void> {
     this.state = "saving";
+    this.clock.interrupted();
     this.events.status("saving", this.spec.name);
     this.network?.hold();
     const startedAt = performance.now();

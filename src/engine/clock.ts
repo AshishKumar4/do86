@@ -95,6 +95,14 @@ export class Clock {
     this.sleepingSince = performance.now();
   }
 
+  /**
+   * The machine did something else than execute or sleep: it saved itself or waited for storage.
+   * The time since the clock was last told the time says nothing about the speed of the guest.
+   */
+  interrupted(): void {
+    this.sleptThisTick = true;
+  }
+
   /** The real time, in milliseconds, from a host whose clock moves. */
   sync(realNow: number): void {
     this.ticks++;

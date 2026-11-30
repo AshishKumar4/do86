@@ -48,15 +48,46 @@ Do not assume platform behaviour. These were measured; measure again before you 
   `exceededWallTime` and the object resets.
 - **Storage writes need syncs.** About 10 MB of SQLite writes without `storage.sync()` reset the
   object. Every writer syncs after 1 MiB (`SYNC_BYTES`).
-- **A facet holds about 224 MB** of wasm or JS buffers. It dies before 256 MB.
+- **A facet holds about 224 MB** of wasm or JS buffers in an empty probe, and dies before 256 MB.
+  A machine with a 128 MiB pool and a 1920x1080 screen ended as `exceededMemory`, again after every
+  restore, and so did Haiku with 96 MiB. The pool is 64 MiB.
+- **Another facet is not a faster place for RAM than SQLite.** An engine reaches a sibling facet
+  only through the object that owns both: 7 ms per 64 KiB extent, 1.5 ms when many are asked for at
+  once. A SQLite read of an extent in the engine takes 0.05 to 0.3 ms and is synchronous; a write
+  with a sync per MiB takes 2.9 ms.
+- **Experimental compatibility flags are rejected on deploy** (error 10021). `precise_timers`, which
+  would give an engine a clock, is one of them. `udp_ingress` is not.
+- **Inbound TCP** reaches the `connect()` handler only through a Spectrum application with a Worker
+  origin (Pro or Business zone, one per zone, one port). There is none yet.
 - **Runtime WebAssembly compilation is blocked.** Modules compile only when the Worker Loader
   loads them (`{ wasm: ArrayBuffer }`).
 - **Bindings for the facet**: `ctx.exports.X({ props })`, not `ctx.exports.X`.
 - **Engine logs** reach the Worker log only through the `tails` entrypoint (`EngineLog`), and
-  only when an invocation of the engine ends.
+  only when an invocation of the engine ends. `wrangler tail` drops events under load, so failed
+  invocations are also kept with the machine: `GET /api/machines/<id>` lists them as `failures`.
+- **An alarm that throws** is retried with backoff and then not at all. A machine without alarms is
+  not saved and never sleeps.
 - **No `ImageData`** in Workers. An exception in a timer callback is silent: the machine reports
   failures as its status.
-- **Deploys reset running objects.** Wait a minute after a deploy and use new machine ids.
+- **Deploys reset running objects**, and for minutes after one, new objects are reset too
+  (invocations end as `canceled`). Wait four minutes after a deploy and use new machine ids.
+- **A disk that the host stores** (`Disk`) has to return an array from `get_state`: the emulator's
+  serializer reads its length.
+
+## Known issues (2026-11-30)
+
+- 16 of 22 catalog systems boot within seven minutes (table in README.md).
+- **Resets in the first minute.** About 4 of 22 new machines lose their engine once: `tick` and
+  `fetch` end as `canceled`, the machine boots again. The `tick` that is canceled has used 100 to
+  450 ms of cpu, where 30 ms is the plan. Cause not found; long turns that starve the owning
+  object are the suspect.
+- **AqeousOS** (2 cpus, SATA, 3.5 GB) reached its shell once and showed nothing in other runs.
+- **ReactOS**: "Can't load boot driver Intelide.sys". **DSL**: black 1024x768 screen. **ToaruOS**:
+  sometimes does not take the key at its boot menu. **Haiku, SliTaz**: too slow.
+- **Tiny Core 15** panics ("Attempted to kill the idle task"); the catalog has version 11.
+- `exceededCpu` ended engines of Haiku, ReactOS and FreeBSD in runs where their alarms were
+  broken, and Haiku once later. A cpu-bound Linux ran 177 s without it. Not understood. Browsers
+  send an `alive` message every 5 s, since an incoming message renews the budget.
 
 ## Build, deploy, test
 
@@ -83,7 +114,8 @@ cd ../do86 && bun scripts/vendor.ts
    of every machine to `.scratch/e2e`. Look at the screens.
 3. **Test with new machine ids.** An old machine continues from its checkpoint.
 4. **Test KolibriOS, Linux and AqeousOS after any change.** They use different paths: floppy and
-   graphics; kernel, serial and network; multiboot, SATA, several cpus and paged memory.
+   graphics; kernel, serial and network; multiboot, SATA, several cpus and paged memory. AqeousOS
+   does not boot yet.
 5. **Production**: `--env production` deletes the Durable Object class of the first version with
    all its data (migration `v2`). Deploy it only when asked.
 6. Scratch files go to `.scratch` (ignored). `/tmp` is RAM on this machine.

@@ -146,9 +146,6 @@ export interface CPU {
   ram_writes_synced(): void;
   video_memory_save_changed(store: (chunk: number, bytes: Uint8Array) => void, maxChunks: number): boolean;
   video_memory_restore(load: (chunk: number, into: Uint8Array) => boolean): void;
-  devices: {
-    ahci?: { is_busy(): boolean };
-  };
 }
 
 export interface V86Options {

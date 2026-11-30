@@ -5786,7 +5786,7 @@ IDEInterface.prototype.set_state = function(state) {
 };
 
 // src/ahci.js
-var AHCI_MEM_ADDRESS = 4271898624, AHCI_MEM_SIZE = 131072, PORT_COUNT = 4, SLOT_COUNT = 32, SECTOR_SIZE2 = 512, TRANSFER_PIECE_SIZE = 1048576, HBA_CAP = 0, HBA_GHC = 4, HBA_IS = 8, HBA_PI = 12, HBA_VS = 16, HBA_CAP2 = 36, HBA_PORTS = 256, HBA_PORT_SIZE = 128, CAP = PORT_COUNT - 1 | SLOT_COUNT - 1 << 8 | 1 << 18 | 2 << 20, VERSION_1_3 = 66304, GHC_HR = 1, GHC_IE = 2, GHC_AE = 1 << 31, PORT_CLB = 0, PORT_FB = 8, PORT_IS = 16, PORT_IE = 20, PORT_CMD = 24, PORT_TFD = 32, PORT_SIG = 36, PORT_SSTS = 40, PORT_SCTL = 44, PORT_SERR = 48, PORT_SACT = 52, PORT_CI = 56, CMD_ST = 1, CMD_SUD = 2, CMD_POD = 4, CMD_FRE = 16, CMD_FR = 16384, CMD_CR = 32768, CMD_WRITABLE = CMD_ST | CMD_SUD | CMD_POD | CMD_FRE, IS_DHRS = 1, IS_PSS = 2, IS_TFES = 1 << 30, SIG_ATA = 257, SSTS_PRESENT = 291, ATA_SR_DRDY2 = 64, ATA_SR_DSC2 = 16, ATA_SR_ERR2 = 1, ATA_ER_ABRT2 = 4, ATA_ER_IDNF = 16, FIS_TYPE_REG_H2D = 39, FIS_TYPE_REG_D2H = 52, FIS_TYPE_PIO_SETUP = 95, RFIS_PIO_SETUP = 32, RFIS_D2H = 64, ATA_CMD_READ_DMA2 = 200, ATA_CMD_READ_DMA_EXT2 = 37, ATA_CMD_WRITE_DMA2 = 202, ATA_CMD_WRITE_DMA_EXT2 = 53, ATA_CMD_FLUSH_CACHE2 = 231, ATA_CMD_FLUSH_CACHE_EXT2 = 234, ATA_CMD_IDENTIFY = 236, ATA_CMD_SET_FEATURES2 = 239, ATA_CMD_READ_VERIFY = 64, ATA_CMD_READ_VERIFY_EXT = 66, ATA_CMD_STANDBY_IMMEDIATE2 = 224, ATA_CMD_IDLE_IMMEDIATE2 = 225, ATA_CMD_CHECK_POWER_MODE = 229, ATA_CMD_INIT_DEVICE_PARAMETERS = 145, ATA_CMD_RECALIBRATE = 16;
+var AHCI_MEM_ADDRESS = 4271898624, AHCI_MEM_SIZE = 131072, PORT_COUNT = 4, SLOT_COUNT = 32, SECTOR_SIZE2 = 512, TRANSFER_PIECE_SIZE = 1048576, HBA_CAP = 0, HBA_GHC = 4, HBA_IS = 8, HBA_PI = 12, HBA_VS = 16, HBA_CAP2 = 36, HBA_PORTS = 256, HBA_PORT_SIZE = 128, CAP = PORT_COUNT - 1 | SLOT_COUNT - 1 << 8 | 1 << 18 | 2 << 20, VERSION_1_3 = 66304, GHC_HR = 1, GHC_IE = 2, GHC_AE = 1 << 31, PORT_CLB = 0, PORT_FB = 8, PORT_IS = 16, PORT_IE = 20, PORT_CMD = 24, PORT_TFD = 32, PORT_SIG = 36, PORT_SSTS = 40, PORT_SCTL = 44, PORT_SERR = 48, PORT_SACT = 52, PORT_CI = 56, CMD_ST = 1, CMD_SUD = 2, CMD_POD = 4, CMD_FRE = 16, CMD_FR = 16384, CMD_CR = 32768, CMD_WRITABLE = CMD_ST | CMD_SUD | CMD_POD | CMD_FRE, IS_DHRS = 1, IS_PSS = 2, IS_TFES = 1 << 30, SIG_ATA = 257, SSTS_PRESENT = 291, ATA_SR_DRDY2 = 64, ATA_SR_DSC2 = 16, ATA_SR_ERR2 = 1, ATA_ER_ABRT2 = 4, ATA_ER_IDNF = 16, FIS_TYPE_REG_H2D = 39, FIS_TYPE_REG_D2H = 52, FIS_TYPE_PIO_SETUP = 95, RFIS_PIO_SETUP = 32, RFIS_D2H = 64, ATA_CMD_READ_DMA2 = 200, ATA_CMD_READ_DMA_EXT2 = 37, ATA_CMD_WRITE_DMA2 = 202, ATA_CMD_WRITE_DMA_EXT2 = 53, ATA_CMD_READ_SECTORS2 = 32, ATA_CMD_READ_SECTORS_EXT2 = 36, ATA_CMD_WRITE_SECTORS2 = 48, ATA_CMD_WRITE_SECTORS_EXT2 = 52, ATA_CMD_FLUSH_CACHE2 = 231, ATA_CMD_FLUSH_CACHE_EXT2 = 234, ATA_CMD_IDENTIFY = 236, ATA_CMD_SET_FEATURES2 = 239, ATA_CMD_READ_VERIFY = 64, ATA_CMD_READ_VERIFY_EXT = 66, ATA_CMD_STANDBY_IMMEDIATE2 = 224, ATA_CMD_IDLE_IMMEDIATE2 = 225, ATA_CMD_CHECK_POWER_MODE = 229, ATA_CMD_INIT_DEVICE_PARAMETERS = 145, ATA_CMD_RECALIBRATE = 16;
 function AHCIController(cpu, disks) {
   this.cpu = cpu, this.name = "ahci", disks.length <= PORT_COUNT, this.ghc = GHC_AE, this.interrupt_status = 0, this.ports = [];
   for (let i = 0; i < PORT_COUNT; i++)
@@ -5917,9 +5917,6 @@ AHCIController.prototype.update_irq = function() {
     port.interrupt_status & port.interrupt_enable && (this.interrupt_status |= 1 << port.index);
   this.interrupt_status && this.ghc & GHC_IE ? this.cpu.devices.pci.raise_irq(this.pci_id) : this.cpu.devices.pci.lower_irq(this.pci_id);
 };
-AHCIController.prototype.is_busy = function() {
-  return this.ports.some((port) => port.running);
-};
 AHCIController.prototype.get_state = function() {
   return [this.ghc, this.interrupt_status, this.ports.map((port) => port.get_state())];
 };
@@ -6005,7 +6002,7 @@ AHCIPort.prototype.run_next_command = function() {
     this.finish(slot, header_addr, 0, 0);
     return;
   }
-  let command = fis[2], is_ext = command === ATA_CMD_READ_DMA_EXT2 || command === ATA_CMD_WRITE_DMA_EXT2, lba = is_ext ? fis[4] + fis[5] * 256 + fis[6] * 65536 + fis[8] * 16777216 + fis[9] * 4294967296 : fis[4] | fis[5] << 8 | fis[6] << 16 | (fis[7] & 15) << 24, count = is_ext ? fis[12] | fis[13] << 8 || 65536 : fis[12] || 256;
+  let command = fis[2], is_ext = command === ATA_CMD_READ_DMA_EXT2 || command === ATA_CMD_WRITE_DMA_EXT2 || command === ATA_CMD_READ_SECTORS_EXT2 || command === ATA_CMD_WRITE_SECTORS_EXT2, lba = is_ext ? fis[4] + fis[5] * 256 + fis[6] * 65536 + fis[8] * 16777216 + fis[9] * 4294967296 : fis[4] | fis[5] << 8 | fis[6] << 16 | (fis[7] & 15) << 24, count = is_ext ? fis[12] | fis[13] << 8 || 65536 : fis[12] || 256;
   if ("" + this.index + h(command, 2) + h(lba) + h(count), 32768, !this.disk) {
     this.finish(slot, header_addr, 0, ATA_ER_ABRT2);
     return;
@@ -6018,9 +6015,13 @@ AHCIPort.prototype.run_next_command = function() {
     }
     case ATA_CMD_READ_DMA2:
     case ATA_CMD_READ_DMA_EXT2:
+    case ATA_CMD_READ_SECTORS2:
+    case ATA_CMD_READ_SECTORS_EXT2:
     case ATA_CMD_WRITE_DMA2:
-    case ATA_CMD_WRITE_DMA_EXT2: {
-      let is_write = command === ATA_CMD_WRITE_DMA2 || command === ATA_CMD_WRITE_DMA_EXT2, regions = this.prdt_entries(table_addr, prdt_length), byte_count = count * SECTOR_SIZE2;
+    case ATA_CMD_WRITE_DMA_EXT2:
+    case ATA_CMD_WRITE_SECTORS2:
+    case ATA_CMD_WRITE_SECTORS_EXT2: {
+      let is_write = command === ATA_CMD_WRITE_DMA2 || command === ATA_CMD_WRITE_DMA_EXT2 || command === ATA_CMD_WRITE_SECTORS2 || command === ATA_CMD_WRITE_SECTORS_EXT2, regions = this.prdt_entries(table_addr, prdt_length), byte_count = count * SECTOR_SIZE2;
       lba + count > this.sector_count ? this.finish(slot, header_addr, 0, ATA_ER_IDNF) : regions.reduce((sum, region) => sum + region.length, 0) < byte_count ? this.finish(slot, header_addr, 0, ATA_ER_ABRT2) : this.transfer(slot, header_addr, regions, lba * SECTOR_SIZE2, byte_count, is_write);
       break;
     }

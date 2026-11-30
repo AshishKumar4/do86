@@ -1,6 +1,7 @@
 // The page of one machine: its screen, keyboard and mouse, and the controls around them.
 
 import {
+  ALIVE_INTERVAL_MS,
   decodeServerMessage,
   encodeClientMessage,
   type ClientMessage,
@@ -223,6 +224,8 @@ function connect(): void {
     setTimeout(connect, delay);
   });
 }
+
+setInterval(() => send({ type: "alive" }), ALIVE_INTERVAL_MS);
 
 // Keyboard
 

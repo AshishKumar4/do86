@@ -58,10 +58,34 @@ changed are sent.
 
 ## Systems
 
-The catalog is in [`src/shared/catalog.ts`](src/shared/catalog.ts): KolibriOS, Linux, FreeDOS,
-AqeousOS, ReactOS, Haiku, SerenityOS, Damn Small Linux, Tiny Core, SliTaz, OpenBSD, NetBSD,
-FreeBSD, 9front, MINIX, HelenOS, Redox, ToaruOS, Tilck, MikeOS and ELKS. You can also boot your
-own image from a URL.
+The catalog is in [`src/shared/catalog.ts`](src/shared/catalog.ts). You can also boot your own
+image from a URL. This is what `scripts/e2e.ts` saw on my staging deployment on 2026-11-30, with
+seven minutes per system:
+
+| System | Result |
+|---|---|
+| FreeDOS, MikeOS, ELKS | Prompt in 2 s |
+| Tilck | Console in 12 s |
+| KolibriOS | Desktop in 18 s |
+| Linux 6.8, Linux 4 | Shell in 18 s and 28 s |
+| HelenOS | Desktop in 36 s |
+| Redox | Login in 82 s |
+| MINIX 3 | Login in 89 s |
+| SerenityOS | Desktop in 130 s |
+| NetBSD | Login in 237 s |
+| 9front | Desktop in 240 s |
+| Tiny Core Linux 11 | Desktop in 256 s |
+| OpenBSD | Login in 377 s |
+| FreeBSD | Login in 411 s |
+| ToaruOS | Desktop in 60 s and 280 s in two runs, stuck at its boot menu in a third |
+| AqeousOS | Its shell in one run, nothing in the next |
+| Haiku, SliTaz | Still booting after seven minutes |
+| Damn Small Linux | Black screen |
+| ReactOS | Stops with "Can't load boot driver Intelide.sys" |
+
+On Linux the test also checks the serial shell, DHCP, HTTP, a TCP connection to another port, a
+save and restore with the memory intact, and a reload of the engine with compiled code: a shell
+loop that took 10 to 19 s ran in 3.5 s afterwards.
 
 ## Run your own
 
@@ -92,9 +116,11 @@ It builds Stratum and copies the result to `vendor/stratum`.
 
 ## Limits
 
+- The emulator is a 32-bit PC. Systems that need a 64-bit processor do not run.
 - The guest is slower than in a browser: a Durable Object has one thread, and the JIT only runs
   code that an earlier run has generated.
-- The clock of a guest runs a few percent slow.
+- A machine is sometimes reset in its first minute and starts again. I have not found the cause.
+- The clock of a guest can be a few percent off.
 - TCP connections from outside (`nc host port`, then the name of a machine) need a Spectrum
   application that points at the Worker. Without one, the code for it is there and nothing
   reaches it.

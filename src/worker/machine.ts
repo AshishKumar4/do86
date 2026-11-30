@@ -43,7 +43,16 @@ export interface MachineInfo {
   generation: number;
   running: boolean;
   report: Report | null;
+  /** How invocations of the engine failed, the last ones. */
+  failures: Failure[];
 }
+
+interface Failure {
+  at: string;
+  text: string;
+}
+
+const FAILURES_KEPT = 40;
 
 export class MachineDO extends DurableObject<Env> {
   private running = false;
@@ -77,7 +86,16 @@ export class MachineDO extends DurableObject<Env> {
       ...stored,
       running: this.running,
       report: this.running ? await this.engine(stored).report() : null,
+      failures: this.ctx.storage.kv.get<Failure[]>("failures") ?? [],
     };
+  }
+
+  /** Called by the log of the engine (EngineLog). */
+  note(texts: string[]): void {
+    if (!this.stored) return;
+    const at = new Date().toISOString();
+    const failures = [...(this.ctx.storage.kv.get<Failure[]>("failures") ?? []), ...texts.map((text) => ({ at, text }))];
+    this.ctx.storage.kv.put("failures", failures.slice(-FAILURES_KEPT));
   }
 
   /** A browser connects. The machine starts if it does not run. */
@@ -181,6 +199,7 @@ export class MachineDO extends DurableObject<Env> {
       const worker = this.env.LOADER.get(`${engineId}-${pack.id}-${this.ctx.id.toString()}`, () => ({
         compatibilityDate: ENGINE_COMPATIBILITY_DATE,
         compatibilityFlags: ["nodejs_compat"],
+        limits: { cpuMs: ENGINE_CPU_MS },
         mainModule: "engine.js",
         modules: {
           "engine.js": engineCode,
@@ -190,7 +209,7 @@ export class MachineDO extends DurableObject<Env> {
           ...packModules(pack),
         },
         env: { IMAGES: this.ctx.exports.Images({ props: {} }) },
-        tails: [this.ctx.exports.EngineLog({ props: { machine: this.ctx.id.name ?? this.ctx.id.toString() } })],
+        tails: [this.ctx.exports.EngineLog({ props: { machine: this.ctx.id.name ?? "" } })],
       }));
       return { class: worker.getDurableObjectClass<Engine>("Engine", { limits: { cpuMs: ENGINE_CPU_MS } }) };
     });

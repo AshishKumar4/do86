@@ -338,6 +338,8 @@ export class Engine extends DurableObject<Env> {
       case "stats":
         viewer.stats = message.subscribe;
         break;
+      case "alive":
+        break;
       default:
         this.machine?.input(message);
     }

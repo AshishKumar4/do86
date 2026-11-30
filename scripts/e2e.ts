@@ -12,6 +12,7 @@ import { deflateSync, inflateRawSync } from "node:zlib";
 import { parseArgs } from "node:util";
 import { CATALOG } from "../src/shared/catalog";
 import {
+  ALIVE_INTERVAL_MS,
   TEXT_CELL_BYTES,
   decodeServerMessage,
   encodeClientMessage,
@@ -46,12 +47,19 @@ const KEY_B = 0x30;
  */
 const BOOTED: Record<
   string,
-  { screen?: RegExp; serial?: RegExp; graphicalWidth?: number; keys?: Array<{ when: RegExp; scancode: number }> }
+  {
+    screen?: RegExp;
+    serial?: RegExp;
+    graphicalWidth?: number;
+    /** The part of a graphical screen that is not black, at least. A desktop: 0.2, the default. */
+    lit?: number;
+    keys?: Array<{ when: RegExp; scancode: number }>;
+  }
 > = {
   kolibri: { graphicalWidth: 800 },
   linux: { serial: /~% $/ },
   freedos: { screen: /A:\\>|FreeDOS/ },
-  aqeous: { graphicalWidth: 800 },
+  aqeous: { serial: /Launching the Shell[\s\S]*>\s*$/ },
   reactos: { graphicalWidth: 640 },
   haiku: { graphicalWidth: 640, keys: [{ when: /Select an OS from the menu/, scancode: ENTER }] },
   serenity: { graphicalWidth: 640 },
@@ -62,13 +70,16 @@ const BOOTED: Record<
   openbsd: { screen: /login:/ },
   netbsd: { screen: /login:/ },
   freebsd: { screen: /login:/ },
-  plan9: { graphicalWidth: 640 },
+  // Asks for its boot device, user, screen and mouse; each prompt shows its default in brackets
+  plan9: { graphicalWidth: 640, keys: [{ when: /\[[^\]]*\]:?\s*$/, scancode: ENTER }] },
   minix: { screen: /login:/, keys: [{ when: /Choose an option/, scancode: ENTER }] },
   helenos: { graphicalWidth: 640 },
-  redox: { graphicalWidth: 640, keys: [{ when: /Arrow keys and enter select mode/, scancode: ENTER }] },
+  redox: { serial: /redox login:/, keys: [{ when: /Arrow keys and enter select mode/, scancode: ENTER }] },
   toaruos: { graphicalWidth: 640, keys: [{ when: /Press <Enter>/, scancode: ENTER }] },
+  // Boots to a console on an 800x600 framebuffer
   tilck: {
-    screen: /[#$] $/m,
+    graphicalWidth: 800,
+    lit: 0.02,
     keys: [
       { when: /b\) Boot\s+>$/, scancode: KEY_B },
       { when: /b\) Boot\s+> b$/, scancode: ENTER },
@@ -112,6 +123,8 @@ class Viewer {
       this.send({ type: "stats", subscribe: true });
       opened.resolve();
     });
+    const alive = setInterval(() => this.send({ type: "alive" }), ALIVE_INTERVAL_MS);
+    socket.addEventListener("close", () => clearInterval(alive));
     socket.addEventListener("error", () => opened.reject(new Error(`${this.id}: the WebSocket failed`)));
     socket.addEventListener("close", (event) => {
       this.note(`closed ${event.code} ${event.reason}`);
@@ -270,6 +283,8 @@ interface Result {
   screen: string;
   serialTail: string;
   stats: Stats | null;
+  /** What the machine recorded about failed invocations of its engine. */
+  failures: string[];
 }
 
 async function act(id: string, action: string): Promise<void> {
@@ -307,19 +322,30 @@ async function test(os: string): Promise<Result> {
       }
       if (expected.serial) return expected.serial.test(viewer.serial);
       if (expected.screen) return expected.screen.test(viewer.screenText());
-      return viewer.graphical && viewer.width >= (expected.graphicalWidth ?? 640) && viewer.litFraction() > 0.2;
+      return (
+        viewer.graphical &&
+        viewer.width >= (expected.graphicalWidth ?? 640) &&
+        viewer.litFraction() > (expected.lit ?? 0.2)
+      );
     }, bootSeconds);
     const mode = viewer.graphical
       ? `${viewer.width}x${viewer.height}, ${Math.round(viewer.litFraction() * 100)}% lit`
       : "text";
     check("boot", booted, `after ${Math.round((Date.now() - startedAt) / 1000)} s, ${mode}, state ${viewer.state}`);
-    // The clock of the machine against this one, over ten seconds
-    const uptimeBefore = viewer.stats?.uptimeSeconds ?? 0;
-    const clockAt = Date.now();
-    await sleep(10_000);
-    const passed = (viewer.stats?.uptimeSeconds ?? 0) - uptimeBefore;
-    const real = (Date.now() - clockAt) / 1000;
-    check("clock", Math.abs(passed - real) < 1.5, `${passed.toFixed(1)} s passed in the machine in ${real.toFixed(1)} s`);
+    // The clock of the machine against this one, over ten seconds in which the machine is not
+    // saved or reloaded (its clock stands still meanwhile). The stats come once a second
+    let passed = 0;
+    let real = 0;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const statusesBefore = viewer.statuses.length;
+      const uptimeBefore = viewer.stats?.uptimeSeconds ?? 0;
+      const clockAt = Date.now();
+      await sleep(10_000);
+      passed = (viewer.stats?.uptimeSeconds ?? 0) - uptimeBefore;
+      real = (Date.now() - clockAt) / 1000;
+      if (viewer.statuses.length === statusesBefore) break;
+    }
+    check("clock", Math.abs(passed - real) < 2, `${passed.toFixed(1)} s passed in the machine in ${real.toFixed(1)} s`);
 
     if (os === "linux" && booted && options.only !== "boot") {
       const answer = await viewer.shell("echo do86-$((6*7))", /do86-42/, 20);
@@ -330,8 +356,14 @@ async function test(os: string): Promise<Result> {
       const http = await viewer.shell("wget -q -O - http://example.com | grep -c 'Example Domain'; echo http-$?", /http-\d+/, 40);
       check("http", http !== null && /http-0/.test(http), http?.trim().split("\n").slice(-2).join(" | ") ?? "no answer");
       // A server that answers on every port: this one is not 80, so the connection is a socket of the Worker
-      const tcp = await viewer.shell("wget -q -O - http://portquiz.net:8080 | grep -c 'Port test successful'; echo tcp-$?", /tcp-\d+/, 40);
-      check("tcp socket", tcp !== null && /tcp-0/.test(tcp), tcp?.trim().split("\n").slice(-2).join(" | ") ?? "no answer");
+      const tcp = await viewer.shell(
+        // The marker is computed, so that the echo of the command does not match it
+        "wget -T 20 -O - http://portquiz.net:8080 2>&1 | tail -n 3; echo tcp-$((1+1))",
+        /tcp-2/,
+        40,
+      );
+      // The page of the server ends with the address that it saw the connection come from
+      check("tcp socket", tcp !== null && /Your IP: \d+\./.test(tcp), tcp?.trim().split("\n").slice(-5).join(" | ") ?? "no answer");
 
       // Save and stop, then continue: the shell still has the variable and the file in RAM
       await viewer.shell(`MARK=${run}; echo ${run} > /tmp/mark; echo set-$?`, /set-0/, 10);
@@ -371,6 +403,13 @@ async function test(os: string): Promise<Result> {
     checks.error = error instanceof Error ? error.message : String(error);
   }
 
+  const info: object | null = await fetch(api(id))
+    .then((response) => response.json())
+    .catch(() => null);
+  const failures: string[] = [];
+  if (info && "failures" in info && Array.isArray(info.failures)) {
+    for (const failure of info.failures) failures.push(`${String(failure.at).slice(11, 19)} ${String(failure.text)}`);
+  }
   const png = viewer.png();
   if (png) await Bun.write(`${out}${os}.png`, png);
   const result: Result = {
@@ -382,6 +421,7 @@ async function test(os: string): Promise<Result> {
     screen: viewer.screenText(),
     serialTail: viewer.serial.slice(-600),
     stats: viewer.stats,
+    failures,
   };
   viewer.close();
   await fetch(api(id), { method: "DELETE" });

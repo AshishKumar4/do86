@@ -98,7 +98,15 @@ export type ClientMessage =
   /** The client has drawn a frame or a text screen. It gets only a few more before it says so. */
   | { type: "ack" }
   | { type: "refresh" }
-  | { type: "stats"; subscribe: boolean };
+  | { type: "stats"; subscribe: boolean }
+  /**
+   * The browser is there. An engine gets a new budget of cpu time with every message that comes
+   * in, and a browser that only watches a screen that does not change sends none otherwise.
+   */
+  | { type: "alive" };
+
+/** How often a client says that it is there. */
+export const ALIVE_INTERVAL_MS = 5000;
 
 const SERVER_TYPES = { frame: 1, text: 2, status: 3, serial: 4, stats: 5, pointer: 6 } as const;
 const CLIENT_TYPES = {
@@ -111,6 +119,7 @@ const CLIENT_TYPES = {
   ack: 8,
   refresh: 9,
   stats: 10,
+  alive: 11,
 } as const;
 
 const FRAME_HEADER_BYTES = 8;
@@ -284,6 +293,8 @@ export function encodeClientMessage(message: ClientMessage): Uint8Array<ArrayBuf
       return Uint8Array.of(CLIENT_TYPES.refresh);
     case "stats":
       return Uint8Array.of(CLIENT_TYPES.stats, message.subscribe ? 1 : 0);
+    case "alive":
+      return Uint8Array.of(CLIENT_TYPES.alive);
   }
 }
 
@@ -319,6 +330,8 @@ export function decodeClientMessage(data: Uint8Array): ClientMessage | null {
     case CLIENT_TYPES.stats:
       if (data.length !== 2) return null;
       return { type: "stats", subscribe: data[1] === 1 };
+    case CLIENT_TYPES.alive:
+      return { type: "alive" };
     default:
       return null;
   }
