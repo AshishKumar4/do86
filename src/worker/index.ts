@@ -5,6 +5,7 @@ import { ACTIONS, type Action } from "./machine";
 import { specFromRequest } from "./spec";
 import { connectTcp } from "./tcp";
 
+export { EngineLog } from "./engine-log";
 export { Images } from "./images";
 export { MachineDO } from "./machine";
 

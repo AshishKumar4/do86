@@ -48,6 +48,18 @@ export class Media {
     return source.kind === "parts" ? source.partSize : 1;
   }
 
+  /** A whole image, for a kernel or anything else that is loaded into memory at once. */
+  async readAll(source: MediaSource): Promise<ArrayBuffer> {
+    const size = await this.size(source);
+    const step = source.kind === "parts" ? source.partSize : MAX_READ_BYTES;
+    const image = new Uint8Array(size);
+    for (let offset = 0; offset < size; offset += step) {
+      const piece = await this.read(source, offset, source.kind === "parts" ? step : Math.min(step, size - offset));
+      image.set(piece.subarray(0, size - offset), offset);
+    }
+    return image.buffer;
+  }
+
   /** `length` bytes at `offset`. Past the end of the image the result is shorter. */
   async read(source: MediaSource, offset: number, length: number): Promise<Uint8Array> {
     const data = await this.fetch(source, offset, length);

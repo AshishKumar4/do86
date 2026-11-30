@@ -5,7 +5,7 @@
 import type { DiskBuffer } from "../../vendor/stratum/libv86.mjs";
 import type { MediaSource } from "../shared/catalog";
 import { MAX_READ_BYTES, type Media } from "./media";
-import { BLOCK_SIZE, type BlockStore } from "./store";
+import { BLOCK_SIZE, SYNC_BYTES, type BlockStore } from "./store";
 
 /** Blocks read from the image on a miss. Grows while the guest reads one block after another. */
 const READ_AHEAD_MIN = 4;
@@ -89,7 +89,16 @@ export class Disk implements DiskBuffer {
         scratch.set(data.subarray(from - start, to - start), from - blockStart);
         this.store.write(this.kind, block, scratch);
       }
-      done();
+      if (this.store.unsyncedBytes < SYNC_BYTES) {
+        done();
+      } else {
+        // The guest gets its answer when the storage has caught up
+        this.busy++;
+        void this.store.sync().then(() => {
+          done();
+          this.finish();
+        });
+      }
     };
 
     if (partial.length === 0) {
@@ -116,14 +125,6 @@ export class Disk implements DiskBuffer {
   }
 
   set_state(): void {}
-
-  /** The whole image, for a kernel or anything else that is loaded into memory at once. */
-  async readAll(): Promise<ArrayBuffer> {
-    const { promise, resolve } = Promise.withResolvers<void>();
-    this.afterFetch(0, this.byteLength, resolve);
-    await promise;
-    return this.assemble(0, this.byteLength).buffer;
-  }
 
   /** A block is local if the store has it or the image has nothing to read for it. */
   private isLocal(block: number): boolean {
@@ -205,9 +206,10 @@ export class Disk implements DiskBuffer {
     const length = unitBlocks >= 1 ? count * BLOCK_SIZE : Math.min(count * BLOCK_SIZE, this.byteLength - first * BLOCK_SIZE);
     const fetch = this.media
       .read(this.source, first * BLOCK_SIZE, unitBlocks >= 1 ? unitBlocks * BLOCK_SIZE : length)
-      .then((data) => {
+      .then(async (data) => {
         const padded = new Uint8Array(BLOCK_SIZE);
         for (let i = 0; i < count; i++) {
+          if (this.store.unsyncedBytes >= SYNC_BYTES) await this.store.sync();
           // The guest may have written a whole block while the image was read
           if (this.store.has(this.kind, first + i)) continue;
           const bytes = data.subarray(i * BLOCK_SIZE, (i + 1) * BLOCK_SIZE);

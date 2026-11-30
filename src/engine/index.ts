@@ -11,6 +11,7 @@ import {
   type ServerMessage,
   type Stats,
 } from "../shared/protocol";
+import { SYNC_INTERVAL_MS } from "./clock";
 import type { JitUnit } from "./jit";
 import type { ImageBucket } from "./media";
 import { Machine } from "./vm";
@@ -79,6 +80,8 @@ export class Engine extends DurableObject<Env> {
     }).then(
       (machine) => {
         this.machine = machine;
+        this.lastFrameAt = 0;
+        this.lastStatsAt = 0;
         // The screen is a new one: its frames are numbered from the start
         for (const viewer of this.viewers) {
           viewer.sentSequence = 0;
@@ -93,6 +96,14 @@ export class Engine extends DurableObject<Env> {
       },
     );
     return this.starting;
+  }
+
+  /**
+   * The real time, which an engine cannot read for itself (see Clock). Resolves when the machine
+   * wants to be told the time again.
+   */
+  tick(realNow: number): Promise<void> {
+    return this.machine?.sync(realNow) ?? scheduler.wait(SYNC_INTERVAL_MS);
   }
 
   /** Save the machine. It continues to run afterwards. */
@@ -265,7 +276,7 @@ export class Engine extends DurableObject<Env> {
   private afterTurn(): void {
     const machine = this.machine;
     if (!machine) return;
-    const now = performance.now();
+    const now = machine.now();
 
     if (this.viewers.size > 0 && now - this.lastFrameAt >= FRAME_INTERVAL_MS) {
       this.lastFrameAt = now;

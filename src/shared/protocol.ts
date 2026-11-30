@@ -8,6 +8,10 @@ const utf8 = new TextDecoder();
 const ZERO_STATS = {
   uptimeSeconds: 0,
   instructionsPerSecond: 0,
+  /** Totals since the machine started: for a look at how the engine paces the guest. */
+  instructions: 0,
+  turns: 0,
+  clockTicks: 0,
   framesPerSecond: 0,
   frameBytesPerSecond: 0,
   generation: 0,

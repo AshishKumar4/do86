@@ -4,13 +4,13 @@
 import { V86, type CPU, type TCPConnection } from "../../vendor/stratum/libv86.mjs";
 import type { MachineSpec, MediaSource } from "../shared/catalog";
 import { statsFrom, type ClientMessage, type MachineState, type Stats } from "../shared/protocol";
-import { Clock } from "./clock";
+import { Clock, SYNC_INTERVAL_MS } from "./clock";
 import { Disk } from "./disk";
 import { Display } from "./display";
 import { Jit } from "./jit";
 import { Media, type ImageBucket } from "./media";
 import { Network } from "./network";
-import { BLOCK_SIZE, BlockStore, Kind } from "./store";
+import { BLOCK_SIZE, BlockStore, Kind, SYNC_BYTES } from "./store";
 import seabios from "./seabios.bin";
 import vgabios from "./vgabios.bin";
 import v86Wasm from "./v86.wasm";
@@ -19,19 +19,29 @@ import v86Wasm from "./v86.wasm";
 const RAM_POOL_BYTES = 64 * 1024 * 1024;
 
 /** A turn runs the guest for about this long before other events get their chance. */
-const TURN_MS = 12;
-const TURN_INSTRUCTIONS_MIN = 50_000;
+const TURN_MS = 6;
+const TURN_INSTRUCTIONS_MIN = 2_000;
 const TURN_INSTRUCTIONS_MAX = 20_000_000;
-/** The longest sleep of an idle guest. Devices wake it earlier. */
+/**
+ * The sleep of a guest that has nothing to do. Devices wake it earlier. A timer shorter than a
+ * millisecond would fire at once without the clock moving, and the guest would wait forever.
+ */
+const IDLE_MS_MIN = 1;
 const IDLE_MS_MAX = 100;
+/**
+ * A guest that executes without a pause gets one of a millisecond after this many turns. Turns
+ * that follow each other at once leave no time to the Durable Object that owns the machine: it
+ * would not learn that the machine wants the time, and its alarm would be late.
+ */
+const TURNS_BETWEEN_PAUSES = Math.round(SYNC_INTERVAL_MS / TURN_MS);
 
-/** Storage is written in steps of this size, each made durable before the next (64 KiB blocks). */
-const SAVE_STEP_BLOCKS = 32;
+/** A checkpoint is written in steps of this many blocks, each made durable before the next. */
+const SAVE_STEP_BLOCKS = SYNC_BYTES / BLOCK_SIZE;
 
 const BOOT_ORDER = { cdrom: 0x123, disk: 0x312, floppy: 0x321 } as const;
 
-/** The images of a machine, in the order of their kinds in the store. */
-const DRIVES = ["floppy", "cdrom", "disk", "sata", "kernel", "initrd"] as const;
+/** The drives of a machine, in the order of their kinds in the store. */
+const DRIVES = ["floppy", "cdrom", "disk", "sata"] as const;
 type Drive = (typeof DRIVES)[number];
 
 const CHECKPOINT = "checkpoint";
@@ -60,15 +70,15 @@ export class Machine {
 
   private state: MachineState = "running";
   private readonly clock: Clock;
-  private readonly startedAt = performance.now();
 
   private resume: (() => void) | null = null;
   private idleMs = 0;
   private timer: NodeJS.Timeout | undefined = undefined;
   private inTurn = false;
-  private turnInstructions = 200_000;
-  private lastBusyTurnAt = 0;
-  private instructionsPerSecond = 0;
+  private turns = 0;
+  private turnsSincePause = 0;
+  /** Answers the one who told the time last, when the machine wants to be told again. */
+  private askForTime: (() => void) | null = null;
 
   /** A checkpoint that is in progress. */
   private saving: Promise<void> | null = null;
@@ -82,7 +92,6 @@ export class Machine {
     private readonly emulator: V86,
     private readonly cpu: CPU,
     private readonly store: BlockStore,
-    private readonly storage: DurableObjectStorage,
     private readonly spec: MachineSpec,
     private readonly disks: Disk[],
     private readonly media: Media,
@@ -104,7 +113,7 @@ export class Machine {
     generation: number,
     events: MachineEvents,
   ): Promise<Machine> {
-    const store = new BlockStore(storage.sql, storage.kv);
+    const store = new BlockStore(storage);
     const media = new Media(bucket);
     const specText = JSON.stringify(spec);
 
@@ -117,33 +126,21 @@ export class Machine {
     events.status(restorable ? "restoring" : "starting", spec.name);
 
     const sizes = store.record<Partial<Record<Drive, number>>>("media-sizes") ?? {};
-    const sources: Partial<Record<Drive, MediaSource>> = {
-      floppy: spec.floppy,
-      cdrom: spec.cdrom,
-      disk: spec.disk,
-      sata: spec.sata,
-      kernel: spec.kernel?.image,
-      initrd: spec.kernel?.initrd,
-    };
     const disks: Partial<Record<Drive, Disk>> = {};
-    let failure: Error | null = null;
     for (const [index, drive] of DRIVES.entries()) {
-      const source = sources[drive];
+      const source: MediaSource | undefined = spec[drive];
       if (!source) continue;
       const size = (sizes[drive] ??= await media.size(source));
-      disks[drive] = new Disk(store, Kind.disk + index, source, size, media, (error) => {
-        failure ??= error;
-        events.status("failed", `Reading the ${drive} image failed: ${error.message}`);
-      });
+      disks[drive] = new Disk(store, Kind.disk + index, source, size, media, (error) =>
+        events.status("failed", `Reading the ${drive} image failed: ${error.message}`),
+      );
     }
     storage.kv.put("media-sizes", sizes);
 
-    const kernel = await disks.kernel?.readAll();
-    const initrd = await disks.initrd?.readAll();
-    if (failure) throw failure;
+    const kernel = spec.kernel && (await media.readAll(spec.kernel.image));
+    const initrd = spec.kernel?.initrd && (await media.readAll(spec.kernel.initrd));
 
-    const parts: { display?: Display; network?: Network; machine?: Machine } = {};
-    const clock = new Clock();
+    const parts: { display?: Display; network?: Network; machine?: Machine; clock?: Clock } = {};
     const jit = new Jit();
     const loaded = Promise.withResolvers<void>();
 
@@ -170,7 +167,7 @@ export class Machine {
       bzimage: spec.kernel?.format === "bzimage" && kernel ? { buffer: kernel } : undefined,
       initrd: initrd ? { buffer: initrd } : undefined,
       cmdline: spec.kernel?.commandLine,
-      microtick: clock.now,
+      microtick: () => parts.clock?.now() ?? 0,
       yield: (idleMs, resume) => parts.machine?.yielded(idleMs, resume),
       ram_store: {
         load: (extent, into) => store.read(Kind.ram, extent, into),
@@ -189,17 +186,17 @@ export class Machine {
 
     const counterAt = cpu.instruction_counter.byteOffset;
     let counter = new Uint32Array(cpu.wasm_memory.buffer, counterAt, 1);
-    clock.attach(() => {
+    const clock = new Clock(() => {
       // The memory moves when it grows
       if (counter.length === 0) counter = new Uint32Array(cpu.wasm_memory.buffer, counterAt, 1);
       return counter[0] ?? 0;
     });
+    parts.clock = clock;
 
     const machine = new Machine(
       emulator,
       cpu,
       store,
-      storage,
       spec,
       Object.values(disks),
       media,
@@ -248,56 +245,79 @@ export class Machine {
     this.timer = undefined;
     if (this.state !== "running" || !this.resume) return;
 
-    const now = performance.now();
-    if (this.lastBusyTurnAt !== 0) {
-      // The previous turn ran without a pause before this one: its duration is known now
-      const ips = (this.turnInstructions * 1000) / Math.max(now - this.lastBusyTurnAt, 1);
-      this.instructionsPerSecond = this.instructionsPerSecond === 0 ? ips : this.instructionsPerSecond * 0.8 + ips * 0.2;
-      this.turnInstructions = Math.min(
-        Math.max(Math.round((this.instructionsPerSecond * TURN_MS) / 1000), TURN_INSTRUCTIONS_MIN),
-        TURN_INSTRUCTIONS_MAX,
-      );
-    }
+    const turnInstructions = Math.min(
+      Math.max(Math.round(TURN_MS / this.clock.msPerInstruction), TURN_INSTRUCTIONS_MIN),
+      TURN_INSTRUCTIONS_MAX,
+    );
 
     this.inTurn = true;
-    this.clock.beginTurn(this.turnInstructions, TURN_MS);
-    const start = this.instructionCount();
-    let executed = 0;
+    this.turns++;
+    this.cpu.set_main_loop_instructions(turnInstructions);
+    this.clock.beginTurn();
+    const resume = this.resume;
+    this.resume = null;
+    this.idleMs = 0;
     try {
-      do {
-        const resume = this.resume;
-        this.resume = null;
-        this.idleMs = 0;
-        resume();
-        executed = (this.instructionCount() - start) >>> 0;
-      } while (this.resume && this.idleMs === 0 && executed < this.turnInstructions);
+      resume();
+      this.clock.endTurn(this.idleMs > 0);
+      this.inTurn = false;
+
+      if (this.serialOut.length > 0) {
+        this.events.serial(Uint8Array.from(this.serialOut));
+        this.serialOut = [];
+      }
+      this.events.turn();
     } catch (error) {
       // The emulator cannot continue. The last checkpoint is intact
-      this.state = "failed";
-      this.events.status("failed", error instanceof Error ? error.message : String(error));
-      return;
-    } finally {
-      this.clock.endTurn();
       this.inTurn = false;
+      this.state = "failed";
+      this.events.status("failed", error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error));
+      this.askForTime?.();
+      return;
     }
+    if (this.clock.sinceSync >= SYNC_INTERVAL_MS) this.askForTime?.();
 
-    const busy = this.idleMs === 0 && executed >= this.turnInstructions;
-    this.lastBusyTurnAt = busy ? now : 0;
-    if (busy) this.turnInstructions = executed;
-
-    if (this.serialOut.length > 0) {
-      this.events.serial(Uint8Array.from(this.serialOut));
-      this.serialOut = [];
-    }
-    this.events.turn();
-
-    if (this.resume && this.state === "running") {
-      this.schedule(Math.min(this.idleMs, IDLE_MS_MAX));
+    if (this.store.unsyncedBytes >= SYNC_BYTES) {
+      // Evicted memory and disk writes: the guest waits until the storage has taken them
+      void this.store.sync().then(() => {
+        this.cpu.ram_writes_synced();
+        this.continue();
+      });
+    } else {
+      this.cpu.ram_writes_synced();
+      this.continue();
     }
   }
 
-  private instructionCount(): number {
-    return new Uint32Array(this.cpu.wasm_memory.buffer, this.cpu.instruction_counter.byteOffset, 1)[0] ?? 0;
+  private continue(): void {
+    if (!this.resume || this.state !== "running") return;
+    if (this.idleMs > 0) {
+      this.turnsSincePause = 0;
+      this.schedule(Math.min(Math.max(Math.ceil(this.idleMs), IDLE_MS_MIN), IDLE_MS_MAX));
+    } else {
+      this.turnsSincePause = (this.turnsSincePause + 1) % TURNS_BETWEEN_PAUSES;
+      this.schedule(this.turnsSincePause === 0 ? IDLE_MS_MIN : 0);
+    }
+  }
+
+  /** The clock of the machine: milliseconds since it started, at the pace of real time. */
+  now(): number {
+    return this.clock.now();
+  }
+
+  /**
+   * The real time, in milliseconds, from a host whose clock moves (see Clock). Resolves when the
+   * machine wants to be told the time again.
+   */
+  sync(realNow: number): Promise<void> {
+    this.clock.sync(realNow);
+    this.askForTime?.();
+    // A machine that does not run keeps no time, and the timers of its engine are free to wait
+    if (this.state !== "running") return scheduler.wait(SYNC_INTERVAL_MS);
+
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.askForTime = resolve;
+    return promise;
   }
 
   /** Input of a browser. While the machine is being saved it waits. */
@@ -380,25 +400,26 @@ export class Machine {
         this.store.write(Kind.ram, extent, bytes);
         extents++;
       };
-      while (!this.cpu.ram_save_changed(putRam, SAVE_STEP_BLOCKS)) await this.storage.sync();
+      while (!this.cpu.ram_save_changed(putRam, SAVE_STEP_BLOCKS)) await this.store.sync();
       this.cpu.ram_save_low(putRam);
-      await this.storage.sync();
+      await this.store.sync();
 
       const putVideo = (chunk: number, bytes: Uint8Array) => this.store.write(Kind.video, chunk, bytes);
-      while (!this.cpu.video_memory_save_changed(putVideo, SAVE_STEP_BLOCKS)) await this.storage.sync();
+      while (!this.cpu.video_memory_save_changed(putVideo, SAVE_STEP_BLOCKS)) await this.store.sync();
 
       const state = new Uint8Array(await this.emulator.save_state());
       stateBytes = state.length;
       for (let at = 0; at < state.length; at += BLOCK_SIZE) {
         this.store.write(Kind.state, at / BLOCK_SIZE, state.subarray(at, at + BLOCK_SIZE));
-        if ((at / BLOCK_SIZE) % SAVE_STEP_BLOCKS === SAVE_STEP_BLOCKS - 1) await this.storage.sync();
+        if (this.store.unsyncedBytes >= SYNC_BYTES) await this.store.sync();
       }
-      await this.storage.sync();
+      await this.store.sync();
     }
 
     const checkpoint: Checkpoint = { spec: JSON.stringify(this.spec), stateBytes, poweredOff };
     this.store.commit(CHECKPOINT, checkpoint);
-    await this.storage.sync();
+    await this.store.sync();
+    this.cpu.ram_writes_synced();
 
     this.checkpoints++;
     this.lastCheckpointMs = performance.now() - startedAt;
@@ -409,6 +430,7 @@ export class Machine {
   async stop(): Promise<void> {
     while (this.saving) await this.saving;
     this.state = "stopped";
+    this.askForTime?.();
     clearTimeout(this.timer);
     this.timer = undefined;
     this.resume = null;
@@ -419,8 +441,11 @@ export class Machine {
   stats(): Stats {
     const ram = this.cpu.ram_get_stats();
     return statsFrom({
-      uptimeSeconds: (performance.now() - this.startedAt) / 1000,
-      instructionsPerSecond: this.lastBusyTurnAt === 0 ? 0 : this.instructionsPerSecond,
+      uptimeSeconds: this.clock.now() / 1000,
+      instructionsPerSecond: 1000 / this.clock.msPerInstruction,
+      instructions: this.clock.instructions,
+      turns: this.turns,
+      clockTicks: this.clock.ticks,
       generation: this.generation,
       jitModulesLoaded: this.jit.modulesLoaded,
       jitHits: this.jit.hits,

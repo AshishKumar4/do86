@@ -50,6 +50,8 @@ export class MachineDO extends DurableObject<Env> {
   private idleTicks = 0;
   /** Modules that the JIT generated since the engine was loaded. */
   private newUnits = 0;
+  /** Counts the times that telling the time was started: only the last one goes on. */
+  private clockRun = 0;
   private queue: Promise<void> = Promise.resolve();
 
   private get stored(): Stored | undefined {
@@ -107,7 +109,7 @@ export class MachineDO extends DurableObject<Env> {
           return this.sleep(stored);
         case "reboot":
           await engine.reset(stored.spec, stored.generation);
-          return this.started();
+          return this.started(stored);
         case "optimize":
           await this.collectJit(stored);
           if (this.newUnits > 0) await this.reload(stored);
@@ -118,7 +120,7 @@ export class MachineDO extends DurableObject<Env> {
   /** Delete the machine with its disks. */
   destroy(): Promise<void> {
     return this.exclusive(async () => {
-      this.running = false;
+      this.stopped();
       this.ctx.facets.delete(ENGINE);
       await this.ctx.storage.deleteAlarm();
       await this.ctx.storage.deleteAll();
@@ -134,9 +136,10 @@ export class MachineDO extends DurableObject<Env> {
       const engine = this.engine(stored);
       const report = await engine.report();
       if (report.state === "stopped" || report.state === "failed") {
-        this.running = false;
+        this.stopped();
         return;
       }
+      this.tellTime(stored);
 
       this.ticks++;
       this.idleTicks = report.clients === 0 ? this.idleTicks + 1 : 0;
@@ -176,7 +179,8 @@ export class MachineDO extends DurableObject<Env> {
           "vgabios.bin": { data: vgabios },
           ...packModules(pack),
         },
-        env: { IMAGES: this.ctx.exports.Images },
+        env: { IMAGES: this.ctx.exports.Images({ props: {} }) },
+        tails: [this.ctx.exports.EngineLog({ props: { machine: this.ctx.id.name ?? this.ctx.id.toString() } })],
       }));
       return { class: worker.getDurableObjectClass<Engine>("Engine") };
     });
@@ -200,10 +204,32 @@ export class MachineDO extends DurableObject<Env> {
   private async start(stored: Stored): Promise<void> {
     if (this.running) return;
     await this.engine(stored).start(stored.spec, stored.generation);
-    await this.started();
+    await this.started(stored);
   }
 
-  private async started(): Promise<void> {
+  /**
+   * Tell the engine the time from now on: it has no clock that moves while it computes. This
+   * object waits while the engine computes, and after each call into the engine its clock shows
+   * the time that has really passed. The engine answers a call when it wants the time again; a
+   * timer of this object would be late while the engine is busy. Each alarm starts this again, as
+   * part of its own invocation.
+   */
+  private tellTime(stored: Stored): void {
+    const run = ++this.clockRun;
+    const engine = this.engine(stored);
+    const loop = async () => {
+      while (this.clockRun === run) await engine.tick(Date.now());
+    };
+    void loop().catch(() => {});
+  }
+
+  private stopped(): void {
+    this.running = false;
+    this.clockRun++;
+  }
+
+  private async started(stored: Stored): Promise<void> {
+    this.tellTime(stored);
     this.running = true;
     this.startedAt = Date.now();
     this.ticks = 0;
@@ -225,7 +251,7 @@ export class MachineDO extends DurableObject<Env> {
 
   private async unload(stored: Stored, state: "stopped" | "optimizing", detail: string): Promise<void> {
     if (this.running) await this.engine(stored).shutdown(state, detail);
-    this.running = false;
+    this.stopped();
     this.ctx.facets.abort(ENGINE, new Error(detail));
     await this.ctx.storage.deleteAlarm();
   }

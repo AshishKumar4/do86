@@ -8,6 +8,12 @@
 
 export const BLOCK_SIZE = 65536;
 
+/**
+ * Writes wait in memory until the storage has taken them, and an object that holds too many is
+ * reset. Whoever writes this much waits for `sync` before it writes more.
+ */
+export const SYNC_BYTES = 1024 * 1024;
+
 /** What a block holds. Disks follow from DISK. */
 export const Kind = { ram: 0, video: 1, state: 2, disk: 8 } as const;
 
@@ -28,13 +34,18 @@ interface Version {
 }
 
 export class BlockStore {
+  /** Bytes written since the last sync. */
+  unsyncedBytes = 0;
+
   private readonly versions = new Map<number, Version>();
   private readonly epochs: Epochs;
+  private readonly sql: SqlStorage;
+  private readonly kv: SyncKvStorage;
 
-  constructor(
-    private readonly sql: SqlStorage,
-    private readonly kv: SyncKvStorage,
-  ) {
+  constructor(private readonly storage: DurableObjectStorage) {
+    const { sql, kv } = storage;
+    this.sql = sql;
+    this.kv = kv;
     sql.exec("CREATE TABLE IF NOT EXISTS blocks (key INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, data BLOB NOT NULL)");
 
     const stored = kv.get<Epochs>("epochs") ?? { committed: 0, current: 0 };
@@ -95,6 +106,13 @@ export class BlockStore {
       isZero(bytes) ? new Uint8Array(0) : bytes,
     );
     this.versions.set(block, { epoch: current, slot });
+    this.unsyncedBytes += bytes.length;
+  }
+
+  /** Resolves when everything written so far is durable. */
+  async sync(): Promise<void> {
+    this.unsyncedBytes = 0;
+    await this.storage.sync();
   }
 
   /** Forget the record of a checkpoint and all blocks of the kinds that only make sense with it. */
@@ -109,7 +127,7 @@ export class BlockStore {
 
   /**
    * Make everything written so far the checkpoint, together with `record`. The caller waits for
-   * the storage to sync before it relies on it.
+   * `sync` before it relies on it.
    */
   commit<T>(name: string, record: T): void {
     this.epochs.committed = this.epochs.current;

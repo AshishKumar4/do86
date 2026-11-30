@@ -280,6 +280,9 @@ async function test(os: string): Promise<Result> {
       ? `${viewer.width}x${viewer.height}, ${Math.round(viewer.litFraction() * 100)}% lit`
       : "text";
     check("boot", booted, `after ${Math.round((Date.now() - startedAt) / 1000)} s, ${mode}, state ${viewer.state}`);
+    const real = (Date.now() - startedAt) / 1000;
+    const uptime = viewer.stats?.uptimeSeconds ?? 0;
+    check("clock", Math.abs(uptime - real) < Math.max(2, real * 0.1), `machine ${uptime.toFixed(1)} s, real ${real.toFixed(1)} s`);
 
     if (os === "linux" && booted && options.only !== "boot") {
       const answer = await viewer.shell("echo do86-$((6*7))", /do86-42/, 20);

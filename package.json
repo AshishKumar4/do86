@@ -8,7 +8,7 @@
     "vendor": "bun scripts/vendor.ts",
     "build": "bun scripts/build.ts",
     "typecheck": "tsc -p tsconfig.json && tsc -p src/client && tsc -p scripts",
-    "deploy:staging": "bun run build && wrangler deploy",
+    "deploy:staging": "bun run build && wrangler deploy --env=\"\"",
     "deploy:production": "bun run build && wrangler deploy --env production",
     "e2e": "bun scripts/e2e.ts"
   },

@@ -10,7 +10,7 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MachineDO"] }],
   "worker_loaders": [{ "binding": "LOADER" }],
   "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "do86-assets" }],
-  "limits": { "cpu_ms": 300000 },
+  "limits": { "cpu_ms": 300000, "subrequests": 10000000 },
   "observability": { "enabled": true },
 
   "env": {

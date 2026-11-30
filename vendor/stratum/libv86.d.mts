@@ -134,6 +134,10 @@ export interface CPU {
   ram_save_low(store: (extent: number, bytes: Uint8Array) => void): void;
   ram_restore_from_store(storedExtents: Iterable<number>): void;
   ram_get_stats(): RamStats;
+  /** A run of the cpu ends after this many instructions, or when the guest has nothing to do. */
+  set_main_loop_instructions(instructions: number): void;
+  /** The store has made durable what it was given: eviction may give it more. */
+  ram_writes_synced(): void;
   video_memory_save_changed(store: (chunk: number, bytes: Uint8Array) => void, maxChunks: number): boolean;
   video_memory_restore(load: (chunk: number, into: Uint8Array) => boolean): void;
   devices: {
