@@ -1,0 +1,135 @@
+// Everything a machine keeps between runs: guest RAM, video memory, device state and disks, as
+// blocks of 64 KiB in the SQLite database of the Durable Object.
+//
+// A checkpoint is a set of blocks that belong together. Blocks are written at any time, but
+// they only count once their epoch is committed, which is one small write. Each block has two
+// rows; a write goes to the row that does not hold the last committed version. After a crash
+// the machine is back at its last checkpoint, with RAM, devices and disks from the same moment.
+
+export const BLOCK_SIZE = 65536;
+
+/** What a block holds. Disks follow from DISK. */
+export const Kind = { ram: 0, video: 1, state: 2, disk: 8 } as const;
+
+const SLOTS = 2;
+const IDS_PER_KIND = 2 ** 32;
+
+interface Epochs {
+  /** Blocks of epochs up to this one are part of the last checkpoint. */
+  committed: number;
+  /** The epoch that writes carry now. */
+  current: number;
+}
+
+/** The newest version of a block: epoch and row. */
+interface Version {
+  epoch: number;
+  slot: number;
+}
+
+export class BlockStore {
+  private readonly versions = new Map<number, Version>();
+  private readonly epochs: Epochs;
+
+  constructor(
+    private readonly sql: SqlStorage,
+    private readonly kv: SyncKvStorage,
+  ) {
+    sql.exec("CREATE TABLE IF NOT EXISTS blocks (key INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, data BLOB NOT NULL)");
+
+    const stored = kv.get<Epochs>("epochs") ?? { committed: 0, current: 0 };
+    // Whatever the last run wrote after its last checkpoint is not part of any checkpoint
+    sql.exec("DELETE FROM blocks WHERE epoch > ?", stored.committed);
+    this.epochs = { committed: stored.committed, current: stored.current + 1 };
+    kv.put("epochs", this.epochs);
+
+    for (const row of sql.exec<{ key: number; epoch: number }>("SELECT key, epoch FROM blocks")) {
+      const block = Math.floor(row.key / SLOTS);
+      const known = this.versions.get(block);
+      if (!known || known.epoch < row.epoch) {
+        this.versions.set(block, { epoch: row.epoch, slot: row.key % SLOTS });
+      }
+    }
+  }
+
+  has(kind: number, id: number): boolean {
+    return this.versions.has(kind * IDS_PER_KIND + id);
+  }
+
+  /** The ids of all blocks of a kind. */
+  *ids(kind: number): IterableIterator<number> {
+    for (const block of this.versions.keys()) {
+      if (Math.floor(block / IDS_PER_KIND) === kind) yield block % IDS_PER_KIND;
+    }
+  }
+
+  /** Fill `into` with the block. Returns false if there is none. */
+  read(kind: number, id: number, into: Uint8Array): boolean {
+    const block = kind * IDS_PER_KIND + id;
+    const version = this.versions.get(block);
+    if (!version) return false;
+
+    const { data } = this.sql
+      .exec<{ data: ArrayBuffer }>("SELECT data FROM blocks WHERE key = ?", block * SLOTS + version.slot)
+      .one();
+    if (data.byteLength === 0) {
+      into.fill(0);
+    } else {
+      into.set(new Uint8Array(data));
+    }
+    return true;
+  }
+
+  /** Blocks are BLOCK_SIZE long, except that the last block of something may be shorter. */
+  write(kind: number, id: number, bytes: Uint8Array): void {
+    const block = kind * IDS_PER_KIND + id;
+    const version = this.versions.get(block);
+    const { current } = this.epochs;
+    // The row of the last committed version stays as it is until this epoch is committed
+    const slot = version === undefined ? 0 : version.epoch === current ? version.slot : 1 - version.slot;
+
+    this.sql.exec(
+      "INSERT OR REPLACE INTO blocks (key, epoch, data) VALUES (?, ?, ?)",
+      block * SLOTS + slot,
+      current,
+      isZero(bytes) ? new Uint8Array(0) : bytes,
+    );
+    this.versions.set(block, { epoch: current, slot });
+  }
+
+  /** Forget the record of a checkpoint and all blocks of the kinds that only make sense with it. */
+  discard(name: string, kinds: number[]): void {
+    for (const kind of kinds) {
+      const firstKey = kind * IDS_PER_KIND * SLOTS;
+      this.sql.exec("DELETE FROM blocks WHERE key >= ? AND key < ?", firstKey, firstKey + IDS_PER_KIND * SLOTS);
+      for (const id of [...this.ids(kind)]) this.versions.delete(kind * IDS_PER_KIND + id);
+    }
+    this.kv.delete(name);
+  }
+
+  /**
+   * Make everything written so far the checkpoint, together with `record`. The caller waits for
+   * the storage to sync before it relies on it.
+   */
+  commit<T>(name: string, record: T): void {
+    this.epochs.committed = this.epochs.current;
+    this.epochs.current++;
+    this.kv.put(name, record);
+    this.kv.put("epochs", this.epochs);
+  }
+
+  record<T>(name: string): T | undefined {
+    return this.kv.get<T>(name);
+  }
+}
+
+function isZero(bytes: Uint8Array): boolean {
+  if (bytes.byteOffset % 8 === 0 && bytes.length % 8 === 0) {
+    const words = new BigUint64Array(bytes.buffer, bytes.byteOffset, bytes.length / 8);
+    for (let i = 0; i < words.length; i++) {
+      if (words[i] !== 0n) return false;
+    }
+    return true;
+  }
+  return bytes.every((byte) => byte === 0);
+}

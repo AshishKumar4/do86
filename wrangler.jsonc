@@ -1,12 +1,30 @@
+// The default environment is staging. Production is `wrangler deploy --env production`.
+// Bindings are not inherited by environments, so production repeats them.
 {
-  "name": "do86",
-  "compatibility_date": "2025-04-01",
-  "compatibility_flags": ["nodejs_compat", "assets_navigation_has_no_effect"],
-  "main": "./src/index.ts",
-  "routes": [{ "pattern": "do86.ashishkumarsingh.com", "custom_domain": true }],
-  "assets": { "not_found_handling": "single-page-application", "binding": "ASSETS", "run_worker_first": true },
-  "durable_objects": { "bindings": [{ "name": "LINUX_VM", "class_name": "LinuxVM" }] },
+  "name": "do86-staging",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-11-01",
+  "routes": [{ "pattern": "do86-staging.ashishkumarsingh.com", "custom_domain": true }],
+  "assets": { "directory": "dist/client", "binding": "ASSETS", "run_worker_first": ["/api/*", "/m/*"] },
+  "durable_objects": { "bindings": [{ "name": "MACHINES", "class_name": "MachineDO" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MachineDO"] }],
+  "worker_loaders": [{ "binding": "LOADER" }],
+  "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "do86-assets" }],
   "limits": { "cpu_ms": 300000 },
   "observability": { "enabled": true },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["LinuxVM"] }]
+
+  "env": {
+    "production": {
+      "name": "do86",
+      "routes": [{ "pattern": "do86.ashishkumarsingh.com", "custom_domain": true }],
+      "durable_objects": { "bindings": [{ "name": "MACHINES", "class_name": "MachineDO" }] },
+      // v1 is the class of the first version of do86. v2 deletes it with everything it stored.
+      "migrations": [
+        { "tag": "v1", "new_sqlite_classes": ["LinuxVM"] },
+        { "tag": "v2", "new_sqlite_classes": ["MachineDO"], "deleted_classes": ["LinuxVM"] }
+      ],
+      "worker_loaders": [{ "binding": "LOADER" }],
+      "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "do86-assets" }]
+    }
+  }
 }

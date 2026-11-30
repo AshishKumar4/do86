@@ -1,0 +1,189 @@
+// Types for the parts of Stratum (github.com/AshishKumar4/stratum) that do86 uses.
+// libv86.mjs and v86.wasm in this directory are built from it; see scripts/vendor.ts.
+
+/** A disk, CD or floppy image that the host stores. Offsets and lengths are in bytes. */
+export interface DiskBuffer {
+  byteLength: number;
+  onload: (() => void) | undefined;
+  /** Calls onload when the buffer is ready for get and set. */
+  load(): void;
+  get(start: number, length: number, done: (data: Uint8Array) => void): void;
+  get_and_cache(start: number, length: number, done: (data: Uint8Array) => void): void;
+  /** The data when it is available without waiting. */
+  get_from_cache(start: number, length: number): Uint8Array | undefined;
+  set(start: number, data: Uint8Array, done: () => void): void;
+  get_buffer(done: (buffer: ArrayBuffer | undefined) => void): void;
+  /** The content is the host's to keep, so there is no state to save. */
+  get_state(): undefined;
+  set_state(state: undefined): void;
+}
+
+/** Guest RAM in a store, in extents of 64 KiB (src/rust/cpu/ram.rs). */
+export interface RamStore {
+  /** Fill `into` with the extent and return true, or return false if the store has none. */
+  load(extent: number, into: Uint8Array): boolean;
+  /** `bytes` is valid until the call returns. */
+  store(extent: number, bytes: Uint8Array): void;
+}
+
+/** Modules of the JIT that the host compiled earlier (src/rust/jit.rs). */
+export interface JitModules {
+  find(code: Uint8Array, keyLow: number, keyHigh: number, entryPoints: Uint16Array): WebAssembly.Module | undefined;
+  known_entry_points(keyLow: number, keyHigh: number): Uint16Array | undefined;
+}
+
+export interface ScreenLayer {
+  image_data: { data: Uint8ClampedArray; width: number; height: number };
+  screen_x: number;
+  screen_y: number;
+  buffer_x: number;
+  buffer_y: number;
+  buffer_width: number;
+  buffer_height: number;
+}
+
+/** What the display device calls. Colours are 0xRRGGBB. */
+export interface ScreenAdapter {
+  put_char(row: number, column: number, character: number, blinking: number, background: number, foreground: number): void;
+  update_cursor(row: number, column: number): void;
+  update_cursor_scanline(start: number, end: number, max: number): void;
+  set_mode(graphical: boolean): void;
+  set_size_text(columns: number, rows: number): void;
+  set_size_graphical(width: number, height: number, virtualWidth: number, virtualHeight: number): void;
+  set_scale(x: number, y: number): void;
+  set_font_bitmap(
+    height: number,
+    width9px: boolean,
+    widthDouble: boolean,
+    copy8thColumn: boolean,
+    bitmap: Uint8Array,
+    changed: boolean,
+  ): void;
+  set_font_page(pageA: number, pageB: number): void;
+  clear_screen(): void;
+  clear_text_state(): void;
+  update_buffer(layers: ScreenLayer[]): void;
+  destroy(): void;
+  pause(): void;
+  continue(): void;
+}
+
+interface BusEvents {
+  "keyboard-code": number;
+  "mouse-delta": [dx: number, dy: number];
+  "mouse-click": [left: boolean, middle: boolean, right: boolean];
+  "mouse-wheel": [dx: number, dy: number];
+  "mouse-absolute": [x: number, y: number, width: number, height: number];
+  "vmware-absolute-mouse": boolean;
+  "serial0-input": number;
+  "serial0-output-byte": number;
+  "net0-receive": Uint8Array;
+  "net0-send": Uint8Array;
+  "emulator-loaded": undefined;
+  "emulator-stopped": undefined;
+  "acpi-power-off": undefined;
+}
+
+export interface Bus {
+  send<E extends keyof BusEvents>(event: E, value: BusEvents[E]): void;
+  register<E extends keyof BusEvents>(event: E, listener: (value: BusEvents[E]) => void, thisValue: object): void;
+}
+
+export interface TCPConnection {
+  /** Of the guest's peer: for a connection that the guest opens, the address it connects to. */
+  psrc: Uint8Array;
+  sport: number;
+  tuple: string;
+  send_buffer: { length: number };
+  on(event: "data", handler: (data: Uint8Array) => void): void;
+  on(event: "connect" | "shutdown" | "close", handler: () => void): void;
+  accept(): void;
+  write(data: Uint8Array): void;
+  close(): void;
+}
+
+/** The emulated network: answers ARP, DHCP, DNS and ping, and turns port 80 into fetch(). */
+export class FetchNetworkAdapter {
+  constructor(bus: Bus, config: { dns_method: "static" | "doh"; doh_server?: string });
+  tcp_conn: Record<string, TCPConnection>;
+  /** Called for every connection that the guest opens, after the port 80 handling. */
+  on_tcp_connection: ((connection: TCPConnection) => void) | undefined;
+  /** Deliver an Ethernet frame to the guest. */
+  receive(frame: Uint8Array): void;
+  /** Open a connection to a port of the guest. */
+  connect(port: number): TCPConnection;
+  destroy(): void;
+}
+
+export interface RamStats {
+  pool_extents: number;
+  free_extents: number;
+  dirty_extents: number;
+  loads: number;
+  zero_fills: number;
+  evictions: number;
+  evictions_written: number;
+  restarts: number;
+  tlb_flushes: number;
+}
+
+export interface CPU {
+  wasm_memory: WebAssembly.Memory;
+  instruction_counter: { readonly byteOffset: number };
+  ram_save_changed(store: (extent: number, bytes: Uint8Array) => void, maxExtents: number): boolean;
+  ram_save_low(store: (extent: number, bytes: Uint8Array) => void): void;
+  ram_restore_from_store(storedExtents: Iterable<number>): void;
+  ram_get_stats(): RamStats;
+  video_memory_save_changed(store: (chunk: number, bytes: Uint8Array) => void, maxChunks: number): boolean;
+  video_memory_restore(load: (chunk: number, into: Uint8Array) => boolean): void;
+  devices: {
+    ahci?: { is_busy(): boolean };
+  };
+}
+
+export interface V86Options {
+  wasm_fn(imports: WebAssembly.Imports): Promise<WebAssembly.Exports>;
+  bios: { buffer: ArrayBuffer };
+  vga_bios: { buffer: ArrayBuffer };
+  memory_size: number;
+  memory_pool_size: number;
+  vga_memory_size: number;
+  cpu_count: number;
+  acpi: boolean;
+  autostart: false;
+  disable_keyboard: true;
+  disable_mouse: true;
+  disable_speaker: true;
+  boot_order: number;
+  net_device: { type: "ne2k" | "virtio" | "none" };
+  fda?: DiskBuffer;
+  cdrom?: DiskBuffer;
+  hda?: DiskBuffer;
+  ahci?: DiskBuffer[];
+  multiboot?: { buffer: ArrayBuffer };
+  bzimage?: { buffer: ArrayBuffer };
+  initrd?: { buffer: ArrayBuffer };
+  cmdline?: string;
+  /** The clock of the emulated hardware, in milliseconds. */
+  microtick(): number;
+  /** Called after each run of the cpu with the time that the guest has nothing to do. */
+  yield(idleMs: number, resume: () => void): void;
+  ram_store: RamStore;
+  jit_modules: JitModules;
+  network_adapter(bus: Bus): { destroy(): void };
+  screen_adapter(fillBuffer: () => void): ScreenAdapter;
+}
+
+export class V86 {
+  constructor(options: V86Options);
+  bus: Bus;
+  v86: { cpu: CPU };
+  add_listener<E extends keyof BusEvents>(event: E, listener: (value: BusEvents[E]) => void): void;
+  run(): Promise<void>;
+  stop(): Promise<void>;
+  destroy(): Promise<void>;
+  save_state(): Promise<ArrayBuffer>;
+  restore_state(state: ArrayBuffer): Promise<void>;
+  keyboard_send_text(text: string, delay?: number): Promise<void>;
+  zstd_decompress(decompressedSize: number, source: Uint8Array): ArrayBuffer;
+}

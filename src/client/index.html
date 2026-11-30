@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>do86</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="home">
+      <div class="brand">
+        <h1>do86</h1>
+        <p>x86 PCs that run inside Cloudflare Durable Objects</p>
+      </div>
+
+      <section id="mine" hidden>
+        <h2>Your machines</h2>
+        <div class="grid" id="mine-grid"></div>
+      </section>
+
+      <div id="catalog"></div>
+
+      <h2>Boot your own image</h2>
+      <form class="card custom" id="custom">
+        <label class="wide">
+          Image URL (https, with range requests)
+          <input name="url" type="url" placeholder="https://example.com/disk.img" required />
+        </label>
+        <label>
+          Attach as
+          <select name="drive">
+            <option value="cdrom">CD-ROM</option>
+            <option value="disk">Hard disk</option>
+            <option value="floppy">Floppy</option>
+          </select>
+        </label>
+        <label>
+          Memory (MB)
+          <input name="memory" type="number" value="256" required />
+        </label>
+        <div class="row">
+          <button class="primary" type="submit">Launch</button>
+          <span class="error" id="custom-error"></span>
+        </div>
+      </form>
+
+      <div class="footer">
+        Each machine is one Durable Object. Its memory and disks live in the object's SQLite database,<br />
+        so a machine continues where it stopped.
+        <a href="https://github.com/AshishKumar4/do86">Source</a>
+      </div>
+    </div>
+    <script type="module" src="/index.js"></script>
+  </body>
+</html>

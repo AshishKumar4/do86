@@ -1,23 +1,26 @@
 {
   "name": "do86",
-  "description": "Run x86 operating systems in Cloudflare Durable Objects via v86 emulation",
+  "description": "x86 PCs in Cloudflare Durable Objects",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
-    "dev": "vite dev --host 0.0.0.0",
-    "build": "vite build",
-    "preview": "vite preview --host 0.0.0.0",
-    "deploy": "bun run build && wrangler deploy"
+    "vendor": "bun scripts/vendor.ts",
+    "build": "bun scripts/build.ts",
+    "typecheck": "tsc -p tsconfig.json && tsc -p src/client && tsc -p scripts",
+    "deploy:staging": "bun run build && wrangler deploy",
+    "deploy:production": "bun run build && wrangler deploy --env production",
+    "e2e": "bun scripts/e2e.ts"
   },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "^1.29.1",
-    "@cloudflare/workers-types": "^4.20260313.1",
-    "typescript": "^5.9.3",
-    "vite": "^7.3.1",
-    "wrangler": "^4.75.0"
+    "@cloudflare/workers-types": "latest",
+    "@types/bun": "latest",
+    "@types/node": "latest",
+    "esbuild": "latest",
+    "typescript": "latest",
+    "wrangler": "latest"
   },
   "dependencies": {
-    "ws": "^8.19.0"
+    "zod": "latest"
   }
 }

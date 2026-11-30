@@ -1,0 +1,259 @@
+// The screen of the machine, as messages for the browsers that watch it.
+//
+// The display device reports the regions that it redrew. They are compared tile by tile with
+// what the browsers already have, and only tiles that differ are sent, deflated.
+
+import { deflateRawSync } from "node:zlib";
+import type { ScreenAdapter, ScreenLayer } from "../../vendor/stratum/libv86.mjs";
+import { TEXT_CELL_BYTES, type Rect, type ServerMessage } from "../shared/protocol";
+
+const TILE_WIDTH = 64;
+const TILE_HEIGHT = 16;
+/** Screens larger than this are not sent. */
+const MAX_PIXELS = 1920 * 1200;
+/** Fast compression: the cost is paid on every frame. */
+const DEFLATE = { level: 1 } as const;
+
+type Message = Extract<ServerMessage, { type: "frame" | "text" }>;
+
+export class Display implements ScreenAdapter {
+  private graphical = false;
+
+  private width = 0;
+  private height = 0;
+  /** The pixels that the browsers have, in the byte order of the device (RGBA). */
+  private shown = new Uint32Array(0);
+  private rects: Rect[] = [];
+  private pixels = new Uint8Array(0);
+  private pixelBytes = 0;
+  private sequence = 0;
+
+  private columns = 0;
+  private rows = 0;
+  private cells = new Uint8Array(0);
+  private cursor = { row: 0, column: 0, visible: true };
+  private textChanged = false;
+
+  /** `fillBuffer` makes the display device report what it redrew, through update_buffer. */
+  constructor(private readonly fillBuffer: () => void) {
+    this.set_size_text(80, 25);
+  }
+
+  /** What changed on the screen since the last call, or null if nothing did. */
+  capture(): Message | null {
+    this.rects = [];
+    this.pixelBytes = 0;
+    this.fillBuffer();
+
+    if (!this.graphical) {
+      if (!this.textChanged) return null;
+      this.textChanged = false;
+      return this.text();
+    }
+    if (this.rects.length === 0) return null;
+    return this.frame(false, this.rects, this.pixels.subarray(0, this.pixelBytes));
+  }
+
+  /** The whole screen as the browsers have it, for a browser that joins. */
+  snapshot(): Message | null {
+    if (!this.graphical) return this.text();
+    if (this.shown.length === 0) return null;
+
+    const rgb = new Uint8Array(this.width * this.height * 3);
+    copyRgb(this.shown, 0, this.width, this.width, this.height, rgb, 0);
+    return this.frame(true, [{ x: 0, y: 0, width: this.width, height: this.height }], rgb);
+  }
+
+  private frame(keyframe: boolean, rects: Rect[], rgb: Uint8Array): Message {
+    this.sequence = (this.sequence + 1) >>> 0;
+    return {
+      type: "frame",
+      keyframe,
+      width: this.width,
+      height: this.height,
+      sequence: this.sequence,
+      rects,
+      pixels: deflateRawSync(rgb, DEFLATE),
+    };
+  }
+
+  private text(): Message {
+    return {
+      type: "text",
+      columns: this.columns,
+      rows: this.rows,
+      cursor: this.cursor.visible ? { row: this.cursor.row, column: this.cursor.column } : null,
+      cells: deflateRawSync(this.cells, DEFLATE),
+    };
+  }
+
+  update_buffer(layers: ScreenLayer[]): void {
+    if (this.shown.length === 0) return;
+
+    for (const layer of layers) {
+      const source = new Uint32Array(
+        layer.image_data.data.buffer,
+        layer.image_data.data.byteOffset,
+        layer.image_data.data.byteLength >> 2,
+      );
+      const stride = layer.image_data.width;
+      const width = Math.min(layer.buffer_width, this.width - layer.screen_x, stride - layer.buffer_x);
+      const height = Math.min(
+        layer.buffer_height,
+        this.height - layer.screen_y,
+        layer.image_data.height - layer.buffer_y,
+      );
+
+      for (let bandY = 0; bandY < height; bandY += TILE_HEIGHT) {
+        const bandHeight = Math.min(TILE_HEIGHT, height - bandY);
+        let runStart = -1;
+
+        for (let tileX = 0; tileX <= width; tileX += TILE_WIDTH) {
+          const tileWidth = Math.min(TILE_WIDTH, width - tileX);
+          const changed =
+            tileWidth > 0 &&
+            this.tileDiffers(
+              source,
+              (layer.buffer_y + bandY) * stride + layer.buffer_x + tileX,
+              stride,
+              (layer.screen_y + bandY) * this.width + layer.screen_x + tileX,
+              tileWidth,
+              bandHeight,
+            );
+
+          if (changed && runStart < 0) {
+            runStart = tileX;
+          } else if (!changed && runStart >= 0) {
+            this.take(
+              source,
+              (layer.buffer_y + bandY) * stride + layer.buffer_x + runStart,
+              stride,
+              { x: layer.screen_x + runStart, y: layer.screen_y + bandY, width: tileX - runStart, height: bandHeight },
+            );
+            runStart = -1;
+          }
+        }
+      }
+    }
+  }
+
+  private tileDiffers(
+    source: Uint32Array,
+    sourceAt: number,
+    stride: number,
+    shownAt: number,
+    width: number,
+    height: number,
+  ): boolean {
+    const shown = this.shown;
+    for (let y = 0; y < height; y++) {
+      const from = sourceAt + y * stride;
+      const to = shownAt + y * this.width;
+      for (let x = 0; x < width; x++) {
+        if (source[from + x] !== shown[to + x]) return true;
+      }
+    }
+    return false;
+  }
+
+  /** Record a changed region: it goes to the browsers and becomes what they have. */
+  private take(source: Uint32Array, sourceAt: number, stride: number, rect: Rect): void {
+    for (let y = 0; y < rect.height; y++) {
+      const from = sourceAt + y * stride;
+      this.shown.set(source.subarray(from, from + rect.width), (rect.y + y) * this.width + rect.x);
+    }
+    this.pixelBytes = copyRgb(source, sourceAt, stride, rect.width, rect.height, this.pixels, this.pixelBytes);
+    this.rects.push(rect);
+  }
+
+  set_mode(graphical: boolean): void {
+    this.graphical = graphical;
+    // The browsers showed the other mode, so they have nothing of this one
+    this.textChanged = true;
+    this.shown.fill(0);
+  }
+
+  set_size_graphical(width: number, height: number): void {
+    if (width === this.width && height === this.height) return;
+    const visible = width > 0 && height > 0 && width * height <= MAX_PIXELS;
+    this.width = visible ? width : 0;
+    this.height = visible ? height : 0;
+    // No pixel of the device is 0 (alpha is always set), so everything counts as changed
+    this.shown = new Uint32Array(this.width * this.height);
+    this.pixels = new Uint8Array(this.width * this.height * 3);
+  }
+
+  set_size_text(columns: number, rows: number): void {
+    if (columns === this.columns && rows === this.rows) return;
+    this.columns = columns;
+    this.rows = rows;
+    this.cells = new Uint8Array(columns * rows * TEXT_CELL_BYTES);
+    this.textChanged = true;
+  }
+
+  put_char(row: number, column: number, character: number, _blinking: number, background: number, foreground: number): void {
+    if (row >= this.rows || column >= this.columns) return;
+    const at = (row * this.columns + column) * TEXT_CELL_BYTES;
+    const cells = this.cells;
+    cells[at] = character;
+    cells[at + 1] = foreground >> 16;
+    cells[at + 2] = foreground >> 8;
+    cells[at + 3] = foreground;
+    cells[at + 4] = background >> 16;
+    cells[at + 5] = background >> 8;
+    cells[at + 6] = background;
+    this.textChanged = true;
+  }
+
+  update_cursor(row: number, column: number): void {
+    if (row === this.cursor.row && column === this.cursor.column) return;
+    this.cursor.row = row;
+    this.cursor.column = column;
+    this.textChanged = true;
+  }
+
+  update_cursor_scanline(start: number, end: number): void {
+    // The device hides the cursor by giving it no scanlines
+    const visible = start <= end;
+    if (visible === this.cursor.visible) return;
+    this.cursor.visible = visible;
+    this.textChanged = true;
+  }
+
+  clear_screen(): void {
+    this.cells.fill(0);
+    this.textChanged = true;
+  }
+
+  // The browsers draw text with their own font and at their own scale
+  set_scale(): void {}
+  set_font_bitmap(): void {}
+  set_font_page(): void {}
+  clear_text_state(): void {}
+  destroy(): void {}
+  pause(): void {}
+  continue(): void {}
+}
+
+/** Append the pixels of a region, without their alpha bytes, to `into` at `at`. Returns the new end. */
+function copyRgb(
+  source: Uint32Array,
+  sourceAt: number,
+  stride: number,
+  width: number,
+  height: number,
+  into: Uint8Array,
+  at: number,
+): number {
+  for (let y = 0; y < height; y++) {
+    const from = sourceAt + y * stride;
+    for (let x = 0; x < width; x++) {
+      const pixel = source[from + x] ?? 0;
+      into[at] = pixel;
+      into[at + 1] = pixel >> 8;
+      into[at + 2] = pixel >> 16;
+      at += 3;
+    }
+  }
+  return at;
+}
