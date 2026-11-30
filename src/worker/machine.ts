@@ -12,10 +12,12 @@ import vgabios from "../../dist/engine/vgabios.bin";
 import type { Engine, Report } from "../engine";
 import type { MachineSpec } from "../shared/catalog";
 import type { Env } from "./env";
-import { packKey, packModules, readPack, updatePack } from "./jit-pack";
+import { EMPTY_PACK, emptyPack, packKey, packModules, readPack, updatePack } from "./jit-pack";
 
 const ENGINE = "engine";
 const ENGINE_COMPATIBILITY_DATE = "2026-11-01";
+/** The most that the platform gives one invocation. */
+const ENGINE_CPU_MS = 300_000;
 
 const TICK_MS = 20_000;
 /** A machine that runs is saved this often. */
@@ -52,6 +54,8 @@ export class MachineDO extends DurableObject<Env> {
   private newUnits = 0;
   /** Counts the times that telling the time was started: only the last one goes on. */
   private clockRun = 0;
+  /** The pack of JIT modules that the engine was loaded with last. */
+  private loadedPack = EMPTY_PACK.id;
   private queue: Promise<void> = Promise.resolve();
 
   private get stored(): Stored | undefined {
@@ -78,23 +82,26 @@ export class MachineDO extends DurableObject<Env> {
 
   /** A browser connects. The machine starts if it does not run. */
   override async fetch(request: Request): Promise<Response> {
-    const stored = this.stored;
-    if (!stored) return new Response("There is no such machine", { status: 404 });
-
-    const engine = await this.loadedEngine(stored);
-    const response = await engine.fetch(request);
+    // In the queue: the engine that the browser attaches to is the one that the queue has now
+    const response = await this.exclusive(async () => {
+      const stored = this.stored;
+      if (!stored) return new Response("There is no such machine", { status: 404 });
+      return (await this.loadedEngine(stored)).fetch(request);
+    });
     // The browser sees the progress and a failure as status messages
-    void this.exclusive(() => this.start(stored)).catch(() => {});
+    if (response.status === 101) void this.exclusive(() => this.start()).catch(() => {});
     return response;
   }
 
   /** A TCP connection to the serial port (`port` null) or to a port of the guest. */
-  async tcp(port: number | null, input: ReadableStream<Uint8Array>): Promise<ReadableStream<Uint8Array>> {
-    const stored = this.stored;
-    if (!stored) throw new Error("There is no such machine");
-    const engine = await this.loadedEngine(stored);
-    await this.exclusive(() => this.start(stored));
-    return port === null ? engine.serial(input) : engine.dial(port, input);
+  tcp(port: number | null, input: ReadableStream<Uint8Array>): Promise<ReadableStream<Uint8Array>> {
+    return this.exclusive(async () => {
+      const stored = this.stored;
+      if (!stored) throw new Error("There is no such machine");
+      const engine = await this.loadedEngine(stored);
+      await this.start();
+      return port === null ? engine.serial(input) : engine.dial(port, input);
+    });
   }
 
   act(action: Action): Promise<void> {
@@ -146,7 +153,8 @@ export class MachineDO extends DurableObject<Env> {
       if (this.idleTicks >= IDLE_TICKS) return this.sleep(stored);
 
       if (Date.now() - this.startedAt >= optimizeAfterMs(stored.generation)) {
-        await this.collectJit(stored);
+        // The machine runs as well without the modules that are lost here
+        await this.collectJit(stored).catch((error: Error) => console.error(`Collecting JIT modules failed: ${error.message}`));
         if (this.newUnits >= OPTIMIZE_MIN_UNITS) return this.reload(stored);
       }
       if (this.ticks % CHECKPOINT_TICKS === 0) await engine.checkpoint();
@@ -167,8 +175,10 @@ export class MachineDO extends DurableObject<Env> {
 
   private engine(stored: Stored): Fetcher<Engine> {
     return this.ctx.facets.get<Engine>(ENGINE, async () => {
-      const pack = await readPack(this.env.BUCKET, await packKey(stored.spec));
-      const worker = this.env.LOADER.get(`${engineId}-${pack.id}`, () => ({
+      const pack = await readPack(this.env.BUCKET, await packKey(engineId, stored.spec));
+      this.loadedPack = pack.id;
+      // An isolate for this machine alone: the emulator keeps state in its modules
+      const worker = this.env.LOADER.get(`${engineId}-${pack.id}-${this.ctx.id.toString()}`, () => ({
         compatibilityDate: ENGINE_COMPATIBILITY_DATE,
         compatibilityFlags: ["nodejs_compat"],
         mainModule: "engine.js",
@@ -182,27 +192,36 @@ export class MachineDO extends DurableObject<Env> {
         env: { IMAGES: this.ctx.exports.Images({ props: {} }) },
         tails: [this.ctx.exports.EngineLog({ props: { machine: this.ctx.id.name ?? this.ctx.id.toString() } })],
       }));
-      return { class: worker.getDurableObjectClass<Engine>("Engine") };
+      return { class: worker.getDurableObjectClass<Engine>("Engine", { limits: { cpuMs: ENGINE_CPU_MS } }) };
     });
   }
 
-  /** The engine, loaded. A pack that cannot be loaded is deleted, and the engine loads without. */
-  private async loadedEngine(stored: Stored): Promise<Fetcher<Engine>> {
-    const engine = this.engine(stored);
-    try {
+  /**
+   * The engine, loaded. A stub may be of an engine that is gone, so a failure is tried again. An
+   * engine that fails twice with the same modules of the JIT is loaded without them.
+   */
+  private loadedEngine(stored: Stored): Promise<Fetcher<Engine>> {
+    const load = async () => {
+      const engine = this.engine(stored);
       await engine.report();
       return engine;
-    } catch (error) {
-      const key = await packKey(stored.spec);
-      if (!(await this.env.BUCKET.head(key))) throw error;
-      await this.env.BUCKET.delete(key);
-      this.ctx.facets.abort(ENGINE, error);
-      return this.engine(stored);
-    }
+    };
+    return load()
+      .catch((first: Error) => {
+        this.ctx.facets.abort(ENGINE, first);
+        return load();
+      })
+      .catch(async (second: Error) => {
+        if (this.loadedPack === EMPTY_PACK.id) throw second;
+        await emptyPack(this.env.BUCKET, await packKey(engineId, stored.spec), this.loadedPack);
+        this.ctx.facets.abort(ENGINE, second);
+        return load();
+      });
   }
 
-  private async start(stored: Stored): Promise<void> {
-    if (this.running) return;
+  private async start(): Promise<void> {
+    const stored = this.stored;
+    if (!stored || this.running) return;
     await this.engine(stored).start(stored.spec, stored.generation);
     await this.started(stored);
   }
@@ -261,7 +280,7 @@ export class MachineDO extends DurableObject<Env> {
     if (!this.running) return;
     const { units, used } = await this.engine(stored).takeJit();
     if (units.length + used.length === 0) return;
-    await updatePack(this.env.BUCKET, await packKey(stored.spec), units, used);
+    await updatePack(this.env.BUCKET, await packKey(engineId, stored.spec), units, used);
     this.newUnits += units.length;
   }
 }

@@ -22,7 +22,7 @@ export class Disk implements DiskBuffer {
   private nextSequentialBlock = -1;
   private busy = 0;
   private idle: Array<() => void> = [];
-  private failure: Error | null = null;
+  private failed = false;
 
   constructor(
     private readonly store: BlockStore,
@@ -30,7 +30,7 @@ export class Disk implements DiskBuffer {
     private readonly source: MediaSource,
     readonly byteLength: number,
     private readonly media: Media,
-    /** Called when the image cannot be read. The guest gets zeros. */
+    /** Called once when the image cannot be read. The device that asked gets no answer. */
     private readonly onFailure: (error: Error) => void,
   ) {
     this.blockCount = Math.ceil(byteLength / BLOCK_SIZE);
@@ -50,12 +50,21 @@ export class Disk implements DiskBuffer {
 
   get(start: number, length: number, done: (data: Uint8Array) => void): void {
     this.readBytes += length;
-    const data = this.get_from_cache(start, length);
-    if (data) {
-      done(data);
-    } else {
-      this.afterFetch(start, length, () => done(this.assemble(start, length)));
+    // The device copies the data into guest memory, which may page memory out to the store: it
+    // gets its answer when the store has room
+    if (this.store.unsyncedBytes < SYNC_BYTES && this.isLocalRange(start, length)) {
+      done(this.assemble(start, length));
+      return;
     }
+    this.busy++;
+    void this.fetched(start, length)
+      .then(() => this.store.sync())
+      .then(
+        () => done(this.assemble(start, length)),
+        // The guest never gets an answer: the machine stops
+        (error: Error) => this.fail(error),
+      )
+      .finally(() => this.finish());
   }
 
   get_and_cache(start: number, length: number, done: (data: Uint8Array) => void): void {
@@ -63,10 +72,7 @@ export class Disk implements DiskBuffer {
   }
 
   get_from_cache(start: number, length: number): Uint8Array | undefined {
-    for (let block = Math.floor(start / BLOCK_SIZE); block * BLOCK_SIZE < start + length; block++) {
-      if (!this.isLocal(block)) return undefined;
-    }
-    return this.assemble(start, length);
+    return this.isLocalRange(start, length) ? this.assemble(start, length) : undefined;
   }
 
   set(start: number, data: Uint8Array, done: () => void): void {
@@ -79,40 +85,41 @@ export class Disk implements DiskBuffer {
         !this.isLocal(block) && (block * BLOCK_SIZE < start || (block + 1) * BLOCK_SIZE > start + data.length),
     );
 
-    const write = () => {
-      const scratch = new Uint8Array(BLOCK_SIZE);
-      for (let block = first; block <= last; block++) {
-        const blockStart = block * BLOCK_SIZE;
-        const from = Math.max(start, blockStart);
-        const to = Math.min(start + data.length, blockStart + BLOCK_SIZE);
-        if (to - from < BLOCK_SIZE && !this.store.read(this.kind, block, scratch)) scratch.fill(0);
-        scratch.set(data.subarray(from - start, to - start), from - blockStart);
-        this.store.write(this.kind, block, scratch);
-      }
-      if (this.store.unsyncedBytes < SYNC_BYTES) {
-        done();
-      } else {
-        // The guest gets its answer when the storage has caught up
-        this.busy++;
-        void this.store.sync().then(() => {
-          done();
-          this.finish();
-        });
-      }
-    };
+    if (partial.length === 0 && this.store.unsyncedBytes + data.length < SYNC_BYTES) {
+      this.writeBlocks(start, data, first, last);
+      done();
+      return;
+    }
 
-    if (partial.length === 0) {
-      write();
-    } else {
-      // The device hands over a view of guest memory; it is ours only until we return
-      data = data.slice();
-      this.busy++;
-      Promise.all(partial.map((block) => this.fetchAround(block)))
-        .catch((error: Error) => this.fail(error))
-        .then(() => {
-          write();
-          this.finish();
-        });
+    // The device hands over a view of guest memory; it is ours only until we return
+    const copy = data.slice();
+    this.busy++;
+    void Promise.all(partial.map((block) => this.fetchAround(block)))
+      .then(async () => {
+        for (let block = first; block <= last; block++) {
+          if (this.store.unsyncedBytes >= SYNC_BYTES) await this.store.sync();
+          this.writeBlocks(start, copy, block, block);
+        }
+        await this.store.sync();
+      })
+      .then(
+        done,
+        // Without the rest of a block, writing it would destroy what the image has there
+        (error: Error) => this.fail(error),
+      )
+      .finally(() => this.finish());
+  }
+
+  /** Write the part of `data`, which starts at `start`, that lies in the blocks `first` to `last`. */
+  private writeBlocks(start: number, data: Uint8Array, first: number, last: number): void {
+    const scratch = new Uint8Array(BLOCK_SIZE);
+    for (let block = first; block <= last; block++) {
+      const blockStart = block * BLOCK_SIZE;
+      const from = Math.max(start, blockStart);
+      const to = Math.min(start + data.length, blockStart + BLOCK_SIZE);
+      if (to - from < BLOCK_SIZE && !this.store.read(this.kind, block, scratch)) scratch.fill(0);
+      scratch.set(data.subarray(from - start, to - start), from - blockStart);
+      this.store.write(this.kind, block, scratch);
     }
   }
 
@@ -120,15 +127,22 @@ export class Disk implements DiskBuffer {
     done(undefined);
   }
 
-  get_state(): undefined {
-    return undefined;
+  get_state(): [] {
+    return [];
   }
 
   set_state(): void {}
 
   /** A block is local if the store has it or the image has nothing to read for it. */
   private isLocal(block: number): boolean {
-    return this.source.kind === "blank" || this.failure !== null || this.store.has(this.kind, block);
+    return this.source.kind === "blank" || this.store.has(this.kind, block);
+  }
+
+  private isLocalRange(start: number, length: number): boolean {
+    for (let block = Math.floor(start / BLOCK_SIZE); block * BLOCK_SIZE < start + length; block++) {
+      if (!this.isLocal(block)) return false;
+    }
+    return true;
   }
 
   private assemble(start: number, length: number): Uint8Array<ArrayBuffer> {
@@ -144,18 +158,13 @@ export class Disk implements DiskBuffer {
     return data;
   }
 
-  private afterFetch(start: number, length: number, then: () => void): void {
+  /** Resolves when the blocks of a range are local. */
+  private async fetched(start: number, length: number): Promise<void> {
     const fetches: Promise<void>[] = [];
     for (let block = Math.floor(start / BLOCK_SIZE); block * BLOCK_SIZE < start + length; block++) {
       if (!this.isLocal(block)) fetches.push(this.fetchAround(block));
     }
-    this.busy++;
-    Promise.all(fetches)
-      .catch((error: Error) => this.fail(error))
-      .then(() => {
-        then();
-        this.finish();
-      });
+    await Promise.all(fetches);
   }
 
   private finish(): void {
@@ -166,8 +175,8 @@ export class Disk implements DiskBuffer {
   }
 
   private fail(error: Error): void {
-    if (!this.failure) {
-      this.failure = error;
+    if (!this.failed) {
+      this.failed = true;
       this.onFailure(error);
     }
   }
@@ -214,11 +223,11 @@ export class Disk implements DiskBuffer {
           if (this.store.has(this.kind, first + i)) continue;
           const bytes = data.subarray(i * BLOCK_SIZE, (i + 1) * BLOCK_SIZE);
           if (bytes.length === BLOCK_SIZE) {
-            this.store.write(this.kind, first + i, bytes);
+            this.store.writeBase(this.kind, first + i, bytes);
           } else {
             padded.fill(0);
             padded.set(bytes);
-            this.store.write(this.kind, first + i, padded);
+            this.store.writeBase(this.kind, first + i, padded);
           }
         }
       })

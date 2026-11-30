@@ -19,7 +19,7 @@ const ORIGINS: Record<string, string | (() => Uint8Array)> = {
   "images/aqeous.bin": `${root}images/aqeous.bin`,
   "images/aqeous-disk.img": () => aqeousDisk(32 * 1024 * 1024),
   "images/dsl-4.11.rc2.iso": `${COPY_SH}dsl-4.11.rc2.iso`,
-  "images/TinyCore-15.0.iso": "http://tinycorelinux.net/15.x/x86/release/TinyCore-15.0.iso",
+  "images/TinyCore-11.0.iso": `${COPY_SH}TinyCore-11.0.iso`,
   "images/slitaz-rolling-2024.iso": `${COPY_SH}slitaz-rolling-2024.iso`,
   "images/linux4.iso": `${COPY_SH}linux4.iso`,
   "images/HelenOS-0.14.1-ia32.iso": `${COPY_SH}HelenOS-0.14.1-ia32.iso`,

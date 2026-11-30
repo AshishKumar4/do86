@@ -10,6 +10,7 @@ import type { MachineSpec } from "../shared/catalog";
 
 /** The modules of a pack are compiled when an engine loads, and stay in its memory. */
 const MAX_PACK_BYTES = 8 * 1024 * 1024;
+const UPDATE_ATTEMPTS = 3;
 
 const indexEntry = z.object({
   hash: z.string(),
@@ -36,15 +37,17 @@ async function sha256(data: Uint8Array | string): Promise<string> {
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-/** Machines that boot the same images run the same code. */
-export async function packKey(spec: MachineSpec): Promise<string> {
+/**
+ * Machines that boot the same images run the same code. The modules of one build of the engine
+ * are of no use to another.
+ */
+export async function packKey(engineId: string, spec: MachineSpec): Promise<string> {
   const media = [spec.floppy, spec.cdrom, spec.disk, spec.sata, spec.kernel];
-  return `jit/${await sha256(JSON.stringify(media))}.pack`;
+  return `jit/${engineId}/${await sha256(JSON.stringify(media))}.pack`;
 }
 
 // The object: the length of the index as 4 bytes, the index as JSON, the code of all units
-export async function readPack(bucket: R2Bucket, key: string): Promise<Pack> {
-  const object = await bucket.get(key);
+async function decode(object: R2ObjectBody | null): Promise<Pack> {
   if (!object) return EMPTY_PACK;
 
   const data = new Uint8Array(await object.arrayBuffer());
@@ -60,44 +63,69 @@ export async function readPack(bucket: R2Bucket, key: string): Promise<Pack> {
   return { id: object.etag, units };
 }
 
-/** Add the modules that a machine generated, note the ones it ran, and drop the oldest over the limit. */
-export async function updatePack(bucket: R2Bucket, key: string, added: JitUnit[], used: string[]): Promise<void> {
-  const pack = await readPack(bucket, key);
-  const now = pack.units.reduce((latest, unit) => Math.max(latest, unit.usedAt), 0) + 1;
-  const byHash = new Map(pack.units.map((unit) => [unit.hash, unit]));
-
-  for (const hash of used) {
-    const unit = byHash.get(hash);
-    if (unit) unit.usedAt = now;
-  }
-  for (const unit of added) {
-    const hash = await sha256(unit.code);
-    byHash.set(hash, {
-      hash,
-      keyLow: unit.keyLow,
-      keyHigh: unit.keyHigh,
-      entryPoints: unit.entryPoints,
-      length: unit.code.length,
-      usedAt: now,
-      code: unit.code,
-    });
-  }
-
-  let bytes = 0;
-  const kept = [...byHash.values()]
-    .sort((a, b) => b.usedAt - a.usedAt)
-    .filter((unit) => (bytes += unit.length) <= MAX_PACK_BYTES);
-
-  const index = new TextEncoder().encode(JSON.stringify(kept.map(({ code: _code, ...entry }) => entry)));
-  const data = new Uint8Array(4 + index.length + kept.reduce((sum, unit) => sum + unit.length, 0));
+function encode(units: Pack["units"]): Uint8Array<ArrayBuffer> {
+  const index = new TextEncoder().encode(JSON.stringify(units.map(({ code: _code, ...entry }) => entry)));
+  const data = new Uint8Array(4 + index.length + units.reduce((sum, unit) => sum + unit.length, 0));
   new DataView(data.buffer).setUint32(0, index.length, true);
   data.set(index, 4);
   let at = 4 + index.length;
-  for (const unit of kept) {
+  for (const unit of units) {
     data.set(unit.code, at);
     at += unit.length;
   }
-  await bucket.put(key, data);
+  return data;
+}
+
+export async function readPack(bucket: R2Bucket, key: string): Promise<Pack> {
+  return decode(await bucket.get(key));
+}
+
+/** Only if the pack is still `pack`: replace it. Returns false if another machine changed it. */
+async function replacePack(bucket: R2Bucket, key: string, pack: Pack, units: Pack["units"]): Promise<boolean> {
+  const onlyIf = pack === EMPTY_PACK ? new Headers({ "If-None-Match": "*" }) : { etagMatches: pack.id };
+  return (await bucket.put(key, encode(units), { onlyIf })) !== null;
+}
+
+/** Take the modules out of a pack that an engine could not load, unless the pack has changed since. */
+export async function emptyPack(bucket: R2Bucket, key: string, id: string): Promise<void> {
+  await bucket.put(key, encode([]), { onlyIf: { etagMatches: id } });
+}
+
+/**
+ * Add the modules that a machine generated, note the ones it ran, and drop the oldest over the
+ * limit. Other machines update the same pack: an update that loses against one is made again.
+ */
+export async function updatePack(bucket: R2Bucket, key: string, added: JitUnit[], used: string[]): Promise<void> {
+  const hashed = await Promise.all(added.map(async (unit) => ({ unit, hash: await sha256(unit.code) })));
+
+  for (let attempt = 0; attempt < UPDATE_ATTEMPTS; attempt++) {
+    const pack = await readPack(bucket, key);
+    const now = pack.units.reduce((latest, unit) => Math.max(latest, unit.usedAt), 0) + 1;
+    const byHash = new Map(pack.units.map((unit) => [unit.hash, unit]));
+
+    for (const hash of used) {
+      const unit = byHash.get(hash);
+      if (unit) unit.usedAt = now;
+    }
+    for (const { unit, hash } of hashed) {
+      byHash.set(hash, {
+        hash,
+        keyLow: unit.keyLow,
+        keyHigh: unit.keyHigh,
+        entryPoints: unit.entryPoints,
+        length: unit.code.length,
+        usedAt: now,
+        code: unit.code,
+      });
+    }
+
+    let bytes = 0;
+    const kept = [...byHash.values()]
+      .sort((a, b) => b.usedAt - a.usedAt)
+      .filter((unit) => (bytes += unit.length) <= MAX_PACK_BYTES);
+    if (await replacePack(bucket, key, pack, kept)) return;
+  }
+  throw new Error(`The pack ${key} changed ${UPDATE_ATTEMPTS} times while it was updated`);
 }
 
 /** The modules of a pack as modules of the engine: ./jit-modules.js and what it imports. */

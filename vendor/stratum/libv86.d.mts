@@ -13,9 +13,9 @@ export interface DiskBuffer {
   get_from_cache(start: number, length: number): Uint8Array | undefined;
   set(start: number, data: Uint8Array, done: () => void): void;
   get_buffer(done: (buffer: ArrayBuffer | undefined) => void): void;
-  /** The content is the host's to keep, so there is no state to save. */
-  get_state(): undefined;
-  set_state(state: undefined): void;
+  /** The content is the host's to keep, so the state that the emulator saves is empty. */
+  get_state(): [];
+  set_state(state: []): void;
 }
 
 /** Guest RAM in a store, in extents of 64 KiB (src/rust/cpu/ram.rs). */
@@ -80,6 +80,7 @@ interface BusEvents {
   "net0-receive": Uint8Array;
   "net0-send": Uint8Array;
   "emulator-loaded": undefined;
+  "emulator-load-failed": Error;
   "emulator-stopped": undefined;
   "acpi-power-off": undefined;
 }
@@ -134,8 +135,13 @@ export interface CPU {
   ram_save_low(store: (extent: number, bytes: Uint8Array) => void): void;
   ram_restore_from_store(storedExtents: Iterable<number>): void;
   ram_get_stats(): RamStats;
-  /** A run of the cpu ends after this many instructions, or when the guest has nothing to do. */
-  set_main_loop_instructions(instructions: number): void;
+  /**
+   * A run of the cpu ends after this much work, or when the guest has nothing to do. Work is
+   * instructions plus the extra work that slow ones are (get_extra_work_ptr).
+   */
+  set_main_loop_work(work: number): void;
+  /** Where in wasm memory the 32-bit count of extra work is. */
+  get_extra_work_ptr(): number;
   /** The store has made durable what it was given: eviction may give it more. */
   ram_writes_synced(): void;
   video_memory_save_changed(store: (chunk: number, bytes: Uint8Array) => void, maxChunks: number): boolean;
@@ -187,6 +193,5 @@ export class V86 {
   stop(): Promise<void>;
   save_state(): Promise<ArrayBuffer>;
   restore_state(state: ArrayBuffer): Promise<void>;
-  keyboard_send_text(text: string, delay?: number): Promise<void>;
   zstd_decompress(decompressedSize: number, source: Uint8Array): ArrayBuffer;
 }

@@ -11,7 +11,13 @@ export class EngineLog extends WorkerEntrypoint<Env, { machine: string }> {
       for (const exception of event.exceptions) {
         console.error(`engine ${this.ctx.props.machine}: ${exception.name}: ${exception.message}`);
       }
-      if (event.outcome !== "ok") console.error(`engine ${this.ctx.props.machine}: an invocation ended as ${event.outcome}`);
+      if (event.outcome !== "ok") {
+        const call = event.event;
+        const kind = call && "rpcMethod" in call ? call.rpcMethod : call && "request" in call ? "fetch" : "other";
+        console.error(
+          `engine ${this.ctx.props.machine}: an invocation (${kind}) ended as ${event.outcome} after ${event.cpuTime} ms of cpu in ${event.wallTime} ms`,
+        );
+      }
     }
   }
 }

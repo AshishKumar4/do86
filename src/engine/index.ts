@@ -33,26 +33,29 @@ export interface Report {
 
 const FRAME_INTERVAL_MS = 1000 / 30;
 const STATS_INTERVAL_MS = 1000;
-/** A browser that has not drawn this many frames gets no more until it has. */
-const MAX_UNACKED_FRAMES = 4;
+/** A browser gets this many screen updates before it has to say that it drew one. */
+const MAX_UNDRAWN_UPDATES = 4;
 /** Output of the serial port that a client gets when it attaches. */
 const SERIAL_HISTORY_BYTES = 16 * 1024;
+/** A TCP client that takes its data slower than the guest sends it loses the connection at this size. */
+const MAX_QUEUED_TCP_BYTES = 4 * 1024 * 1024;
 
 interface Viewer {
   socket: WebSocket;
-  sentSequence: number;
-  ackedSequence: number;
-  /** It missed frames and needs the whole screen. */
+  /** Screen updates that it got and has not drawn. */
+  undrawn: number;
+  /** It missed updates and needs the whole screen. */
   stale: boolean;
   stats: boolean;
 }
 
 export class Engine extends DurableObject<Env> {
   private machine: Machine | null = null;
-  private starting: Promise<void> | null = null;
   private state: MachineState = "stopped";
   private detail = "";
   private absolutePointer = false;
+  /** One at a time: what starts, saves or stops the machine. */
+  private lifecycle: Promise<void> = Promise.resolve();
 
   private readonly viewers = new Set<Viewer>();
   private readonly serialListeners = new Set<(data: Uint8Array) => void>();
@@ -71,40 +74,15 @@ export class Engine extends DurableObject<Env> {
     // A failure that nothing catches would otherwise only show as a machine that does not answer
     addEventListener("unhandledrejection", (event) => {
       const reason: Error | string = event.reason;
-      this.setStatus("failed", reason instanceof Error ? `${reason.message}\n${reason.stack ?? ""}` : String(reason));
+      const detail = reason instanceof Error ? `${reason.message}\n${reason.stack ?? ""}` : String(reason);
+      if (this.machine) this.machine.fail(detail);
+      else this.setStatus("failed", detail);
     });
   }
 
   /** Boot the machine or continue it from its checkpoint. Does nothing if it runs. */
   start(spec: MachineSpec, generation: number): Promise<void> {
-    this.starting ??= Machine.start(this.ctx.storage, spec, this.env.IMAGES, generation, {
-      status: (state, detail) => this.setStatus(state, detail),
-      serial: (data) => this.serialOutput(data),
-      pointer: (absolute) => {
-        this.absolutePointer = absolute;
-        this.broadcast({ type: "pointer", absolute });
-      },
-      turn: () => this.afterTurn(),
-      poweredOff: () => void this.powerOff(),
-    }).then(
-      (machine) => {
-        this.machine = machine;
-        this.lastFrameAt = 0;
-        this.lastStatsAt = 0;
-        // The screen is a new one: its frames are numbered from the start
-        for (const viewer of this.viewers) {
-          viewer.sentSequence = 0;
-          viewer.ackedSequence = 0;
-          viewer.stale = true;
-        }
-      },
-      (error: Error) => {
-        this.starting = null;
-        this.setStatus("failed", error.message);
-        throw error;
-      },
-    );
-    return this.starting;
+    return this.exclusive(() => this.boot(spec, generation, false));
   }
 
   /**
@@ -116,33 +94,30 @@ export class Engine extends DurableObject<Env> {
   }
 
   /** Save the machine. It continues to run afterwards. */
-  async checkpoint(): Promise<void> {
-    await this.machine?.checkpoint();
+  checkpoint(): Promise<void> {
+    return this.exclusive(async () => this.machine?.checkpoint());
   }
 
   /** Save the machine and stop it. The browsers are told why and disconnected. */
-  async shutdown(state: MachineState, detail: string): Promise<void> {
-    if (!(await this.halt(false))) return;
-    this.setStatus(state, detail);
-    for (const viewer of this.viewers) viewer.socket.close(1012, detail);
-    this.viewers.clear();
+  shutdown(state: MachineState, detail: string): Promise<void> {
+    return this.exclusive(async () => {
+      if (!(await this.halt(false))) return;
+      this.setStatus(state, detail);
+      for (const viewer of this.viewers) viewer.socket.close(1012, detail);
+      this.viewers.clear();
+    });
   }
 
-  /** Switch the machine off and on again. Its disks stay; its memory does not. */
-  async reset(spec: MachineSpec, generation: number): Promise<void> {
-    await this.halt(true);
-    await this.start(spec, generation);
-  }
-
-  /** Save the machine (`poweredOff`: its disks only) and stop it. Returns false if none runs. */
-  private async halt(poweredOff: boolean): Promise<boolean> {
-    const machine = this.machine;
-    if (!machine) return false;
-    this.machine = null;
-    this.starting = null;
-    await machine.checkpoint(poweredOff);
-    await machine.stop();
-    return true;
+  /**
+   * Switch the machine off and on again. Its disks stay; its memory does not. A machine that
+   * failed gets the disks of its last checkpoint.
+   */
+  reset(spec: MachineSpec, generation: number): Promise<void> {
+    return this.exclusive(async () => {
+      const failed = this.state === "failed";
+      await this.halt(true);
+      await this.boot(spec, generation, failed);
+    });
   }
 
   report(): Report {
@@ -168,7 +143,7 @@ export class Engine extends DurableObject<Env> {
     socket.accept();
     socket.binaryType = "arraybuffer";
 
-    const viewer: Viewer = { socket, sentSequence: 0, ackedSequence: 0, stale: true, stats: false };
+    const viewer: Viewer = { socket, undrawn: 0, stale: true, stats: false };
     this.viewers.add(viewer);
     socket.addEventListener("message", (event) => {
       if (event.data instanceof ArrayBuffer) this.fromViewer(viewer, new Uint8Array(event.data));
@@ -177,82 +152,175 @@ export class Engine extends DurableObject<Env> {
     socket.addEventListener("close", detach);
     socket.addEventListener("error", detach);
 
-    this.send(viewer, { type: "status", state: this.state, detail: this.detail });
-    this.send(viewer, { type: "pointer", absolute: this.absolutePointer });
-    if (this.serialHistory.length > 0) this.send(viewer, { type: "serial", data: this.serialHistory });
-    this.refresh(viewer);
+    this.send(viewer, encodeServerMessage({ type: "status", state: this.state, detail: this.detail }));
+    this.send(viewer, encodeServerMessage({ type: "pointer", absolute: this.absolutePointer }));
+    if (this.serialHistory.length > 0) {
+      this.send(viewer, encodeServerMessage({ type: "serial", data: this.serialHistory }));
+    }
+    this.showScreen(viewer, null);
 
     return new Response(null, { status: 101, webSocket: client });
   }
 
   /** The serial port as a pair of byte streams, for a TCP connection. */
   serial(input: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
-    return this.attach(
-      input,
-      (data) => this.machine?.input({ type: "serial", data }),
-      (emit) => {
+    return this.attach(input, {
+      deliver: (data) => this.machine?.input({ type: "serial", data }),
+      // The port has no end: the connection lasts until the client gives it up
+      inputEnded: () => {},
+      listen: (emit) => {
         emit(this.serialHistory);
         this.serialListeners.add(emit);
         return () => this.serialListeners.delete(emit);
       },
-    );
+    });
   }
 
   /** A TCP connection to a port of the guest, as a pair of byte streams. */
   dial(port: number, input: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
     const connection = this.machine?.dial(port);
     if (!connection) throw new Error("The machine has no network or does not run");
-    return this.attach(
-      input,
-      (data) => connection.write(data),
-      (emit, end) => {
+    return this.attach(input, {
+      deliver: (data) => connection.write(data),
+      // The client has sent everything; the guest may still answer
+      inputEnded: () => connection.close(),
+      listen: (emit, end) => {
+        // The data is a view of the buffer of the network card
         connection.on("data", (data) => emit(data.slice()));
+        connection.on("shutdown", end);
         connection.on("close", end);
         return () => connection.close();
       },
-    );
+    });
   }
 
   /**
-   * Join a stream of bytes from outside (`input`, delivered to `deliver`) with one to outside:
-   * `listen` gets the function that emits bytes and one that ends the stream, and returns what
-   * to do when either side closes.
+   * Join the two directions of a connection from outside: `input` goes to `deliver`, and what
+   * `listen` is given to emit goes out. Each direction ends on its own; the connection is over
+   * when both have, or when one breaks.
    */
   private attach(
     input: ReadableStream<Uint8Array>,
-    deliver: (data: Uint8Array) => void,
-    listen: (emit: (data: Uint8Array) => void, end: () => void) => () => void,
+    guest: {
+      deliver(data: Uint8Array): void;
+      inputEnded(): void;
+      /** Gets what emits bytes to the client and what ends them. Returns what releases the guest's side. */
+      listen(emit: (data: Uint8Array) => void, end: () => void): () => void;
+    },
   ): ReadableStream<Uint8Array> {
     this.tcpConnections++;
-    let detach = () => {};
-    let closed = false;
-    const close = () => {
-      if (closed) return;
-      closed = true;
+    const inputGone = new AbortController();
+    let release = () => {};
+    let open = 2;
+    const directionEnded = () => {
+      if (--open > 0) return;
       this.tcpConnections--;
-      detach();
+      release();
+    };
+    let outputEnded = false;
+    const endOutput = (controller: ReadableStreamDefaultController<Uint8Array>) => {
+      if (outputEnded) return;
+      outputEnded = true;
+      controller.close();
+      directionEnded();
     };
 
-    const output = new ReadableStream<Uint8Array>({
-      start: (controller) => {
-        detach = listen(
-          (data) => {
-            if (!closed) controller.enqueue(data);
-          },
-          () => {
-            if (!closed) controller.close();
-            close();
-          },
-        );
+    const output = new ReadableStream<Uint8Array>(
+      {
+        start: (controller) => {
+          release = guest.listen(
+            (data) => {
+              if (outputEnded) return;
+              controller.enqueue(data);
+              if ((controller.desiredSize ?? 0) < -MAX_QUEUED_TCP_BYTES) {
+                endOutput(controller);
+                inputGone.abort();
+              }
+            },
+            () => endOutput(controller),
+          );
+        },
+        // The client is gone: nothing more goes either way
+        cancel: () => {
+          if (!outputEnded) {
+            outputEnded = true;
+            directionEnded();
+          }
+          inputGone.abort();
+        },
       },
-      cancel: close,
-    });
+      new ByteLengthQueuingStrategy({ highWaterMark: 0 }),
+    );
 
     void input
-      .pipeTo(new WritableStream({ write: deliver }))
-      .catch(() => {})
-      .finally(close);
+      .pipeTo(new WritableStream({ write: guest.deliver }), { signal: inputGone.signal })
+      .then(guest.inputEnded, () => {})
+      .finally(directionEnded);
     return output;
+  }
+
+  /** One at a time, in the order of the calls. */
+  private exclusive<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.lifecycle.then(task);
+    this.lifecycle = result.then(
+      () => {},
+      () => {},
+    );
+    return result;
+  }
+
+  private async boot(spec: MachineSpec, generation: number, fresh: boolean): Promise<void> {
+    if (this.machine) {
+      if (this.state !== "failed") return;
+      // Nothing of a machine that failed is saved: it starts again from its last checkpoint
+      await this.machine.stop();
+      this.machine = null;
+    }
+    try {
+      this.machine = await Machine.start(
+        this.ctx.storage,
+        spec,
+        this.env.IMAGES,
+        generation,
+        {
+          status: (state, detail) => this.setStatus(state, detail),
+          serial: (data) => this.serialOutput(data),
+          pointer: (absolute) => {
+            this.absolutePointer = absolute;
+            this.broadcast({ type: "pointer", absolute });
+          },
+          turn: () => this.afterTurn(),
+          poweredOff: () => void this.powerOff(),
+        },
+        fresh,
+      );
+    } catch (error) {
+      this.setStatus("failed", error instanceof Error ? error.message : String(error));
+      throw error;
+    }
+    this.lastFrameAt = 0;
+    this.lastStatsAt = 0;
+    // The screen is a new one
+    for (const viewer of this.viewers) viewer.stale = true;
+  }
+
+  /** Save the machine (`poweredOff`: its disks only) and stop it. Returns false if there is none. */
+  private async halt(poweredOff: boolean): Promise<boolean> {
+    const machine = this.machine;
+    if (!machine) return false;
+    await machine.checkpoint(poweredOff);
+    await machine.stop();
+    this.machine = null;
+    return true;
+  }
+
+  /** The guest switched itself off. */
+  private powerOff(): Promise<void> {
+    return this.exclusive(async () => {
+      if (await this.halt(true)) {
+        this.setStatus("stopped", "The system switched itself off. Its disks are saved.");
+      }
+    });
   }
 
   private fromViewer(viewer: Viewer, data: Uint8Array): void {
@@ -260,11 +328,12 @@ export class Engine extends DurableObject<Env> {
     if (!message) return;
     switch (message.type) {
       case "ack":
-        viewer.ackedSequence = message.sequence;
-        if (viewer.stale) this.refresh(viewer);
+        viewer.undrawn = Math.max(0, viewer.undrawn - 1);
+        if (viewer.stale) this.showScreen(viewer, null);
         break;
       case "refresh":
-        this.refresh(viewer);
+        viewer.stale = true;
+        this.showScreen(viewer, null);
         break;
       case "stats":
         viewer.stats = message.subscribe;
@@ -274,12 +343,23 @@ export class Engine extends DurableObject<Env> {
     }
   }
 
-  /** Send a viewer the whole screen. */
-  private refresh(viewer: Viewer): void {
-    const snapshot = this.machine?.display.snapshot();
-    if (!snapshot) return;
-    viewer.stale = false;
-    this.send(viewer, snapshot);
+  /**
+   * Send a viewer the update of the screen, or the whole screen if it missed one. A viewer that
+   * has not drawn what it got gets nothing now and the whole screen later.
+   */
+  private showScreen(viewer: Viewer, update: Uint8Array<ArrayBuffer> | null): void {
+    if (viewer.undrawn >= MAX_UNDRAWN_UPDATES) {
+      viewer.stale = true;
+      return;
+    }
+    if (viewer.stale || !update) {
+      const snapshot = this.machine?.display.snapshot();
+      if (!snapshot) return;
+      update = encodeServerMessage(snapshot);
+      viewer.stale = false;
+    }
+    viewer.undrawn++;
+    this.send(viewer, update);
   }
 
   private afterTurn(): void {
@@ -294,18 +374,7 @@ export class Engine extends DurableObject<Env> {
         const encoded = encodeServerMessage(update);
         this.framesSent++;
         this.frameBytesSent += encoded.length;
-        for (const viewer of this.viewers) {
-          // Sequence numbers wrap; the difference does not
-          const unacked = (viewer.sentSequence - viewer.ackedSequence) >>> 0;
-          if (update.type === "frame" && unacked >= MAX_UNACKED_FRAMES) {
-            viewer.stale = true;
-          } else if (viewer.stale) {
-            this.refresh(viewer);
-          } else {
-            if (update.type === "frame") viewer.sentSequence = update.sequence;
-            viewer.socket.send(encoded);
-          }
-        }
+        for (const viewer of this.viewers) this.showScreen(viewer, encoded);
       }
     }
 
@@ -321,7 +390,7 @@ export class Engine extends DurableObject<Env> {
       if (stats) {
         const encoded = encodeServerMessage({ type: "stats", stats });
         for (const viewer of this.viewers) {
-          if (viewer.stats) viewer.socket.send(encoded);
+          if (viewer.stats) this.send(viewer, encoded);
         }
       }
     }
@@ -334,12 +403,6 @@ export class Engine extends DurableObject<Env> {
       framesPerSecond: this.framesPerSecond,
       frameBytesPerSecond: this.frameBytesPerSecond,
     };
-  }
-
-  private async powerOff(): Promise<void> {
-    if (await this.halt(true)) {
-      this.setStatus("stopped", "The system switched itself off. Its disks are saved.");
-    }
   }
 
   private setStatus(state: MachineState, detail: string): void {
@@ -361,11 +424,15 @@ export class Engine extends DurableObject<Env> {
 
   private broadcast(message: ServerMessage): void {
     const encoded = encodeServerMessage(message);
-    for (const viewer of this.viewers) viewer.socket.send(encoded);
+    for (const viewer of this.viewers) this.send(viewer, encoded);
   }
 
-  private send(viewer: Viewer, message: ServerMessage): void {
-    if (message.type === "frame") viewer.sentSequence = message.sequence;
-    viewer.socket.send(encodeServerMessage(message));
+  private send(viewer: Viewer, encoded: Uint8Array<ArrayBuffer>): void {
+    try {
+      viewer.socket.send(encoded);
+    } catch {
+      // The socket closed and its event has not arrived yet
+      this.viewers.delete(viewer);
+    }
   }
 }

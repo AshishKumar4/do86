@@ -49,12 +49,17 @@ export class BlockStore {
     sql.exec("CREATE TABLE IF NOT EXISTS blocks (key INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, data BLOB NOT NULL)");
 
     const stored = kv.get<Epochs>("epochs") ?? { committed: 0, current: 0 };
-    // Whatever the last run wrote after its last checkpoint is not part of any checkpoint
-    sql.exec("DELETE FROM blocks WHERE epoch > ?", stored.committed);
     this.epochs = { committed: stored.committed, current: stored.current + 1 };
     kv.put("epochs", this.epochs);
+    // Whatever the last run wrote after its last checkpoint is not part of any checkpoint
+    this.rollback();
+  }
 
-    for (const row of sql.exec<{ key: number; epoch: number }>("SELECT key, epoch FROM blocks")) {
+  /** Forget everything that was written since the last checkpoint. */
+  rollback(): void {
+    this.sql.exec("DELETE FROM blocks WHERE epoch > ?", this.epochs.committed);
+    this.versions.clear();
+    for (const row of this.sql.exec<{ key: number; epoch: number }>("SELECT key, epoch FROM blocks")) {
       const block = Math.floor(row.key / SLOTS);
       const known = this.versions.get(block);
       if (!known || known.epoch < row.epoch) {
@@ -99,14 +104,28 @@ export class BlockStore {
     // The row of the last committed version stays as it is until this epoch is committed
     const slot = version === undefined ? 0 : version.epoch === current ? version.slot : 1 - version.slot;
 
+    this.put(block, { epoch: current, slot }, bytes);
+  }
+
+  private put(block: number, version: Version, bytes: Uint8Array): void {
     this.sql.exec(
       "INSERT OR REPLACE INTO blocks (key, epoch, data) VALUES (?, ?, ?)",
-      block * SLOTS + slot,
-      current,
+      block * SLOTS + version.slot,
+      version.epoch,
       isZero(bytes) ? new Uint8Array(0) : bytes,
     );
-    this.versions.set(block, { epoch: current, slot });
+    this.versions.set(block, version);
     this.unsyncedBytes += bytes.length;
+  }
+
+  /**
+   * Keep a block of an image, which never changes: it belongs to no checkpoint and outlives all
+   * of them. A block that exists stays as it is.
+   */
+  writeBase(kind: number, id: number, bytes: Uint8Array): void {
+    const block = kind * IDS_PER_KIND + id;
+    if (this.versions.has(block)) return;
+    this.put(block, { epoch: 0, slot: 0 }, bytes);
   }
 
   /** Resolves when everything written so far is durable. */

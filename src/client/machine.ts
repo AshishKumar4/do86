@@ -8,7 +8,7 @@ import {
   type Stats,
 } from "../shared/protocol";
 import { act, create, nameOf, remember } from "./machines";
-import { SCANCODES } from "./scancodes";
+import { SCANCODES, US_KEYS } from "./scancodes";
 import { Screen } from "./screen";
 
 function required<T extends Element>(selector: string, type: new () => T): T {
@@ -46,7 +46,7 @@ function send(message: ClientMessage): void {
   if (socket?.readyState === WebSocket.OPEN) socket.send(encodeClientMessage(message));
 }
 
-const screen = new Screen(canvas, (sequence) => send({ type: "ack", sequence }));
+const screen = new Screen(canvas, () => send({ type: "ack" }));
 
 function showOverlay(title: string, detail: string, action: { label: string; run: () => void } | null): void {
   overlay.hidden = false;
@@ -82,7 +82,8 @@ function setStatus(next: MachineState, detail: string): void {
       showOverlay("Loading compiled code", detail, null);
       break;
     case "stopped":
-      if (detail) showOverlay("Stopped", detail, { label: "Start", run: reboot });
+      // A machine that was saved continues when someone connects; one that switched itself off boots
+      if (detail) showOverlay("Stopped", detail, { label: "Start", run: connect });
       break;
     case "failed":
       showOverlay("The machine failed", detail, { label: "Reboot", run: reboot });
@@ -178,6 +179,8 @@ function appendSerial(data: Uint8Array): void {
 }
 
 function connect(): void {
+  if (socket) return;
+  state = "starting";
   const next = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/machines/${id}/socket`);
   next.binaryType = "arraybuffer";
   socket = next;
@@ -213,6 +216,8 @@ function connect(): void {
   next.addEventListener("close", () => {
     if (socket !== next) return;
     socket = null;
+    // A machine that stopped or failed stays that way until the user starts it
+    if (state === "stopped" || state === "failed") return;
     if (state !== "optimizing") showOverlay("Reconnecting", "The connection to the machine was lost.", null);
     const delay = RECONNECT_MS[Math.min(reconnects++, RECONNECT_MS.length - 1)];
     setTimeout(connect, delay);
@@ -230,8 +235,16 @@ function key(event: KeyboardEvent, down: boolean): void {
 canvas.addEventListener("keydown", (event) => key(event, true));
 canvas.addEventListener("keyup", (event) => key(event, false));
 canvas.addEventListener("paste", (event) => {
-  const text = event.clipboardData?.getData("text");
-  if (text) send({ type: "paste", text });
+  // Typed on a US keyboard, which is what a guest expects unless it was told otherwise
+  for (const character of event.clipboardData?.getData("text") ?? "") {
+    const typed = US_KEYS.get(character);
+    if (!typed) continue;
+    const shift = SCANCODES.ShiftLeft;
+    if (typed.shift && shift !== undefined) send({ type: "key", down: true, scancode: shift });
+    send({ type: "key", down: true, scancode: typed.scancode });
+    send({ type: "key", down: false, scancode: typed.scancode });
+    if (typed.shift && shift !== undefined) send({ type: "key", down: false, scancode: shift });
+  }
 });
 
 // Mouse: a guest with an absolute pointing device follows the cursor; any other needs it captured

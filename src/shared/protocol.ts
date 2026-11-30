@@ -55,6 +55,9 @@ export interface Rect {
   height: number;
 }
 
+/** The most that one serial message from a client carries. */
+export const MAX_SERIAL_INPUT_BYTES = 4096;
+
 /** A character cell of the text screen: CP437 code and 24-bit colours. */
 export const TEXT_CELL_BYTES = 7;
 
@@ -65,7 +68,6 @@ export type ServerMessage =
       keyframe: boolean;
       width: number;
       height: number;
-      sequence: number;
       rects: Rect[];
       /** deflate-raw of the RGB pixels of all rects, row by row, in order. */
       pixels: Uint8Array;
@@ -92,10 +94,9 @@ export type ClientMessage =
   /** Bit 0 left, bit 1 middle, bit 2 right. */
   | { type: "mouseButtons"; buttons: number }
   | { type: "mouseWheel"; dy: number }
-  | { type: "paste"; text: string }
   | { type: "serial"; data: Uint8Array }
-  /** The client has drawn the frame with this sequence number. */
-  | { type: "ack"; sequence: number }
+  /** The client has drawn a frame or a text screen. It gets only a few more before it says so. */
+  | { type: "ack" }
   | { type: "refresh" }
   | { type: "stats"; subscribe: boolean };
 
@@ -106,14 +107,13 @@ const CLIENT_TYPES = {
   mousePosition: 3,
   mouseButtons: 4,
   mouseWheel: 5,
-  paste: 6,
   serial: 7,
   ack: 8,
   refresh: 9,
   stats: 10,
 } as const;
 
-const FRAME_HEADER_BYTES = 12;
+const FRAME_HEADER_BYTES = 8;
 const RECT_BYTES = 8;
 const TEXT_HEADER_BYTES = 8;
 const NO_CURSOR = 0xffff;
@@ -134,8 +134,7 @@ export function encodeServerMessage(message: ServerMessage): Uint8Array<ArrayBuf
       view.setUint8(1, message.keyframe ? 1 : 0);
       view.setUint16(2, message.width, true);
       view.setUint16(4, message.height, true);
-      view.setUint32(6, message.sequence, true);
-      view.setUint16(10, message.rects.length, true);
+      view.setUint16(6, message.rects.length, true);
       message.rects.forEach((rect, i) => {
         const at = FRAME_HEADER_BYTES + i * RECT_BYTES;
         view.setUint16(at, rect.x, true);
@@ -186,7 +185,7 @@ export function decodeServerMessage(data: Uint8Array): ServerMessage | null {
   switch (data[0]) {
     case SERVER_TYPES.frame: {
       if (data.length < FRAME_HEADER_BYTES) return null;
-      const rectCount = view.getUint16(10, true);
+      const rectCount = view.getUint16(6, true);
       const pixelsAt = FRAME_HEADER_BYTES + rectCount * RECT_BYTES;
       if (data.length < pixelsAt) return null;
       const rects: Rect[] = [];
@@ -204,7 +203,6 @@ export function decodeServerMessage(data: Uint8Array): ServerMessage | null {
         keyframe: view.getUint8(1) === 1,
         width: view.getUint16(2, true),
         height: view.getUint16(4, true),
-        sequence: view.getUint32(6, true),
         rects,
         pixels: data.subarray(pixelsAt),
       };
@@ -278,16 +276,10 @@ export function encodeClientMessage(message: ClientMessage): Uint8Array<ArrayBuf
       data[0] = CLIENT_TYPES.mouseWheel;
       return data;
     }
-    case "paste":
-      return withPayload(Uint8Array.of(CLIENT_TYPES.paste), text.encode(message.text));
     case "serial":
       return withPayload(Uint8Array.of(CLIENT_TYPES.serial), message.data);
-    case "ack": {
-      const data = new Uint8Array(5);
-      data[0] = CLIENT_TYPES.ack;
-      new DataView(data.buffer).setUint32(1, message.sequence, true);
-      return data;
-    }
+    case "ack":
+      return Uint8Array.of(CLIENT_TYPES.ack);
     case "refresh":
       return Uint8Array.of(CLIENT_TYPES.refresh);
     case "stats":
@@ -316,13 +308,12 @@ export function decodeClientMessage(data: Uint8Array): ClientMessage | null {
     case CLIENT_TYPES.mouseWheel:
       if (data.length !== 3) return null;
       return { type: "mouseWheel", dy: view.getInt16(1, true) };
-    case CLIENT_TYPES.paste:
-      return { type: "paste", text: utf8.decode(data.subarray(1)) };
     case CLIENT_TYPES.serial:
+      // What a terminal sends at once; more would only wait in memory for the guest
+      if (data.length > 1 + MAX_SERIAL_INPUT_BYTES) return null;
       return { type: "serial", data: data.subarray(1) };
     case CLIENT_TYPES.ack:
-      if (data.length !== 5) return null;
-      return { type: "ack", sequence: view.getUint32(1, true) };
+      return { type: "ack" };
     case CLIENT_TYPES.refresh:
       return { type: "refresh" };
     case CLIENT_TYPES.stats:

@@ -700,7 +700,7 @@ function IO(cpu) {
   this.ports = [], this.cpu = cpu;
   for (var i = 0; i < 65536; i++)
     this.ports[i] = this.create_empty_entry();
-  for (var memory_size = cpu.guest_memory_size, i = 0; i << MMAP_BLOCK_BITS < memory_size; i++)
+  for (var memory_size = cpu.guest_memory_size, i = 0; i < memory_size / MMAP_BLOCK_SIZE; i++)
     cpu.memory_map_read8[i] = cpu.memory_map_write8[i] = void 0, cpu.memory_map_read32[i] = cpu.memory_map_write32[i] = void 0;
   this.mmap_register(
     memory_size,
@@ -3964,10 +3964,13 @@ function view_slice(view2, offset, length) {
 var CMOS_RTC_SECONDS = 0, CMOS_RTC_SECONDS_ALARM = 1, CMOS_RTC_MINUTES = 2, CMOS_RTC_MINUTES_ALARM = 3, CMOS_RTC_HOURS = 4, CMOS_RTC_HOURS_ALARM = 5, CMOS_RTC_DAY_WEEK = 6, CMOS_RTC_DAY_MONTH = 7, CMOS_RTC_MONTH = 8, CMOS_RTC_YEAR = 9, CMOS_STATUS_A = 10, CMOS_STATUS_B = 11, CMOS_STATUS_C = 12, CMOS_STATUS_D = 13, CMOS_DIAG_STATUS = 14;
 var CMOS_FLOPPY_DRIVE_TYPE = 16, CMOS_DISK_DATA = 18, CMOS_EQUIPMENT_INFO = 20, CMOS_MEM_BASE_LOW = 21, CMOS_MEM_BASE_HIGH = 22, CMOS_MEM_OLD_EXT_LOW = 23, CMOS_MEM_OLD_EXT_HIGH = 24, CMOS_DISK_DRIVE1_TYPE = 25, CMOS_DISK_DRIVE2_TYPE = 26, CMOS_DISK_DRIVE1_CYL = 27, CMOS_DISK_DRIVE2_CYL = 36, CMOS_MEM_EXTMEM_LOW = 48, CMOS_MEM_EXTMEM_HIGH = 49, CMOS_CENTURY = 50, CMOS_MEM_EXTMEM2_LOW = 52, CMOS_MEM_EXTMEM2_HIGH = 53, CMOS_CENTURY2 = 55, CMOS_BIOS_BOOTFLAG1 = 56, CMOS_BIOS_DISKTRANSFLAG = 57, CMOS_BIOS_BOOTFLAG2 = 61, CMOS_MEM_HIGHMEM_LOW = 91, CMOS_MEM_HIGHMEM_MID = 92, CMOS_MEM_HIGHMEM_HIGH = 93, CMOS_BIOS_SMP_COUNT = 95, BOOT_ORDER_CD_FIRST = 291, BOOT_ORDER_HD_FIRST = 786, BOOT_ORDER_FD_FIRST = 801;
 function RTC(cpu) {
-  this.cpu = cpu, this.cmos_index = 0, this.cmos_data = new Uint8Array(128), this.rtc_time = Date.now(), this.last_update = this.rtc_time, this.next_interrupt = 0, this.next_interrupt_alarm = 0, this.periodic_interrupt = !1, this.periodic_interrupt_time = 1e3 / 1024, this.cmos_a = 38, this.cmos_b = 2, this.cmos_c = 0, this.cmos_diag_status = 0, this.nmi_disabled = 0, this.update_interrupt = !1, this.update_interrupt_time = 0, cpu.io.register_write(112, this, function(out_byte) {
+  this.cpu = cpu, this.cmos_index = 0, this.cmos_data = new Uint8Array(128), this.wall_clock_offset = Date.now() - v86.microtick(), this.rtc_time = this.now(), this.last_update = this.rtc_time, this.next_interrupt = 0, this.next_interrupt_alarm = 0, this.periodic_interrupt = !1, this.periodic_interrupt_time = 1e3 / 1024, this.cmos_a = 38, this.cmos_b = 2, this.cmos_c = 0, this.cmos_diag_status = 0, this.nmi_disabled = 0, this.update_interrupt = !1, this.update_interrupt_time = 0, cpu.io.register_write(112, this, function(out_byte) {
     this.cmos_index = out_byte & 127, this.nmi_disabled = out_byte >> 7;
   }), cpu.io.register_write(113, this, this.cmos_port_write), cpu.io.register_read(113, this, this.cmos_port_read);
 }
+RTC.prototype.now = function() {
+  return this.wall_clock_offset + v86.microtick();
+};
 RTC.prototype.get_state = function() {
   var state = [];
   return state[0] = this.cmos_index, state[1] = this.cmos_data, state[2] = this.rtc_time, state[3] = this.last_update, state[4] = this.next_interrupt, state[5] = this.next_interrupt_alarm, state[6] = this.periodic_interrupt, state[7] = this.periodic_interrupt_time, state[8] = this.cmos_a, state[9] = this.cmos_b, state[10] = this.cmos_c, state[11] = this.nmi_disabled, state[12] = this.update_interrupt, state[13] = this.update_interrupt_time, state[14] = this.cmos_diag_status, state;
@@ -3976,7 +3979,7 @@ RTC.prototype.set_state = function(state) {
   this.cmos_index = state[0], this.cmos_data = state[1], this.rtc_time = state[2], this.last_update = state[3], this.next_interrupt = state[4], this.next_interrupt_alarm = state[5], this.periodic_interrupt = state[6], this.periodic_interrupt_time = state[7], this.cmos_a = state[8], this.cmos_b = state[9], this.cmos_c = state[10], this.nmi_disabled = state[11], this.update_interrupt = state[12] || !1, this.update_interrupt_time = state[13] || 0, this.cmos_diag_status = state[14] || 0;
 };
 RTC.prototype.timer = function(time, legacy_mode) {
-  time = Date.now(), this.rtc_time += time - this.last_update, this.last_update = time, this.periodic_interrupt && this.next_interrupt < time ? (this.cpu.device_raise_irq(8), this.cmos_c |= 192, this.next_interrupt += this.periodic_interrupt_time * Math.ceil((time - this.next_interrupt) / this.periodic_interrupt_time)) : this.next_interrupt_alarm && this.next_interrupt_alarm < time ? (this.cpu.device_raise_irq(8), this.cmos_c |= 160, this.next_interrupt_alarm = 0) : this.update_interrupt && this.update_interrupt_time < time && (this.cpu.device_raise_irq(8), this.cmos_c |= 144, this.update_interrupt_time = time + 1e3);
+  time = this.now(), this.rtc_time += time - this.last_update, this.last_update = time, this.periodic_interrupt && this.next_interrupt < time ? (this.cpu.device_raise_irq(8), this.cmos_c |= 192, this.next_interrupt += this.periodic_interrupt_time * Math.ceil((time - this.next_interrupt) / this.periodic_interrupt_time)) : this.next_interrupt_alarm && this.next_interrupt_alarm < time ? (this.cpu.device_raise_irq(8), this.cmos_c |= 160, this.next_interrupt_alarm = 0) : this.update_interrupt && this.update_interrupt_time < time && (this.cpu.device_raise_irq(8), this.cmos_c |= 144, this.update_interrupt_time = time + 1e3);
   let t = 100;
   return this.periodic_interrupt && this.next_interrupt && (t = Math.min(t, Math.max(0, this.next_interrupt - time))), this.next_interrupt_alarm && (t = Math.min(t, Math.max(0, this.next_interrupt_alarm - time))), this.update_interrupt && (t = Math.min(t, Math.max(0, this.update_interrupt_time - time))), t;
 };
@@ -4038,8 +4041,8 @@ RTC.prototype.cmos_port_write = function(data_byte) {
       this.cmos_a = data_byte & 127, this.periodic_interrupt_time = 1e3 / (32768 >> (this.cmos_a & 15) - 1), "" + h(this.cmos_a, 2) + this.periodic_interrupt_time, 65536;
       break;
     case 11:
-      if (this.cmos_b = data_byte, this.cmos_b & 128 && (this.cmos_b &= 239), this.cmos_b & 64 && (this.next_interrupt = Date.now()), this.cmos_b & 32) {
-        let now = /* @__PURE__ */ new Date(), seconds = this.decode_time(this.cmos_data[CMOS_RTC_SECONDS_ALARM]), minutes = this.decode_time(this.cmos_data[CMOS_RTC_MINUTES_ALARM]), hours = this.decode_time(this.cmos_data[CMOS_RTC_HOURS_ALARM]), alarm_date = new Date(Date.UTC(
+      if (this.cmos_b = data_byte, this.cmos_b & 128 && (this.cmos_b &= 239), this.cmos_b & 64 && (this.next_interrupt = this.now()), this.cmos_b & 32) {
+        let now = new Date(this.now()), seconds = this.decode_time(this.cmos_data[CMOS_RTC_SECONDS_ALARM]), minutes = this.decode_time(this.cmos_data[CMOS_RTC_MINUTES_ALARM]), hours = this.decode_time(this.cmos_data[CMOS_RTC_HOURS_ALARM]), alarm_date = new Date(Date.UTC(
           now.getUTCFullYear(),
           now.getUTCMonth(),
           now.getUTCDate(),
@@ -4049,7 +4052,7 @@ RTC.prototype.cmos_port_write = function(data_byte) {
         )), ms_from_now = alarm_date - now;
         "" + alarm_date + hours + minutes + seconds + ms_from_now, 65536, this.next_interrupt_alarm = +alarm_date;
       }
-      this.cmos_b & 16 && (65536, this.update_interrupt_time = Date.now()), "" + h(this.cmos_b, 2), 65536;
+      this.cmos_b & 16 && (65536, this.update_interrupt_time = this.now()), "" + h(this.cmos_b, 2), 65536;
       break;
     case CMOS_DIAG_STATUS:
       this.cmos_diag_status = data_byte;
@@ -5783,7 +5786,7 @@ IDEInterface.prototype.set_state = function(state) {
 };
 
 // src/ahci.js
-var AHCI_MEM_ADDRESS = 4271898624, AHCI_MEM_SIZE = 131072, PORT_COUNT = 4, SLOT_COUNT = 32, SECTOR_SIZE2 = 512, HBA_CAP = 0, HBA_GHC = 4, HBA_IS = 8, HBA_PI = 12, HBA_VS = 16, HBA_CAP2 = 36, HBA_PORTS = 256, HBA_PORT_SIZE = 128, CAP = PORT_COUNT - 1 | SLOT_COUNT - 1 << 8 | 1 << 18 | 2 << 20, VERSION_1_3 = 66304, GHC_HR = 1, GHC_IE = 2, GHC_AE = 1 << 31, PORT_CLB = 0, PORT_FB = 8, PORT_IS = 16, PORT_IE = 20, PORT_CMD = 24, PORT_TFD = 32, PORT_SIG = 36, PORT_SSTS = 40, PORT_SCTL = 44, PORT_SERR = 48, PORT_SACT = 52, PORT_CI = 56, CMD_ST = 1, CMD_SUD = 2, CMD_POD = 4, CMD_FRE = 16, CMD_FR = 16384, CMD_CR = 32768, CMD_WRITABLE = CMD_ST | CMD_SUD | CMD_POD | CMD_FRE, IS_DHRS = 1, IS_PSS = 2, IS_TFES = 1 << 30, SIG_ATA = 257, SSTS_PRESENT = 291, ATA_SR_DRDY2 = 64, ATA_SR_DSC2 = 16, ATA_SR_ERR2 = 1, ATA_ER_ABRT2 = 4, ATA_ER_IDNF = 16, FIS_TYPE_REG_H2D = 39, FIS_TYPE_REG_D2H = 52, FIS_TYPE_PIO_SETUP = 95, RFIS_PIO_SETUP = 32, RFIS_D2H = 64, ATA_CMD_READ_DMA2 = 200, ATA_CMD_READ_DMA_EXT2 = 37, ATA_CMD_WRITE_DMA2 = 202, ATA_CMD_WRITE_DMA_EXT2 = 53, ATA_CMD_FLUSH_CACHE2 = 231, ATA_CMD_FLUSH_CACHE_EXT2 = 234, ATA_CMD_IDENTIFY = 236, ATA_CMD_SET_FEATURES2 = 239, ATA_CMD_READ_VERIFY = 64, ATA_CMD_READ_VERIFY_EXT = 66, ATA_CMD_STANDBY_IMMEDIATE2 = 224, ATA_CMD_IDLE_IMMEDIATE2 = 225, ATA_CMD_CHECK_POWER_MODE = 229, ATA_CMD_INIT_DEVICE_PARAMETERS = 145, ATA_CMD_RECALIBRATE = 16;
+var AHCI_MEM_ADDRESS = 4271898624, AHCI_MEM_SIZE = 131072, PORT_COUNT = 4, SLOT_COUNT = 32, SECTOR_SIZE2 = 512, TRANSFER_PIECE_SIZE = 1048576, HBA_CAP = 0, HBA_GHC = 4, HBA_IS = 8, HBA_PI = 12, HBA_VS = 16, HBA_CAP2 = 36, HBA_PORTS = 256, HBA_PORT_SIZE = 128, CAP = PORT_COUNT - 1 | SLOT_COUNT - 1 << 8 | 1 << 18 | 2 << 20, VERSION_1_3 = 66304, GHC_HR = 1, GHC_IE = 2, GHC_AE = 1 << 31, PORT_CLB = 0, PORT_FB = 8, PORT_IS = 16, PORT_IE = 20, PORT_CMD = 24, PORT_TFD = 32, PORT_SIG = 36, PORT_SSTS = 40, PORT_SCTL = 44, PORT_SERR = 48, PORT_SACT = 52, PORT_CI = 56, CMD_ST = 1, CMD_SUD = 2, CMD_POD = 4, CMD_FRE = 16, CMD_FR = 16384, CMD_CR = 32768, CMD_WRITABLE = CMD_ST | CMD_SUD | CMD_POD | CMD_FRE, IS_DHRS = 1, IS_PSS = 2, IS_TFES = 1 << 30, SIG_ATA = 257, SSTS_PRESENT = 291, ATA_SR_DRDY2 = 64, ATA_SR_DSC2 = 16, ATA_SR_ERR2 = 1, ATA_ER_ABRT2 = 4, ATA_ER_IDNF = 16, FIS_TYPE_REG_H2D = 39, FIS_TYPE_REG_D2H = 52, FIS_TYPE_PIO_SETUP = 95, RFIS_PIO_SETUP = 32, RFIS_D2H = 64, ATA_CMD_READ_DMA2 = 200, ATA_CMD_READ_DMA_EXT2 = 37, ATA_CMD_WRITE_DMA2 = 202, ATA_CMD_WRITE_DMA_EXT2 = 53, ATA_CMD_FLUSH_CACHE2 = 231, ATA_CMD_FLUSH_CACHE_EXT2 = 234, ATA_CMD_IDENTIFY = 236, ATA_CMD_SET_FEATURES2 = 239, ATA_CMD_READ_VERIFY = 64, ATA_CMD_READ_VERIFY_EXT = 66, ATA_CMD_STANDBY_IMMEDIATE2 = 224, ATA_CMD_IDLE_IMMEDIATE2 = 225, ATA_CMD_CHECK_POWER_MODE = 229, ATA_CMD_INIT_DEVICE_PARAMETERS = 145, ATA_CMD_RECALIBRATE = 16;
 function AHCIController(cpu, disks) {
   this.cpu = cpu, this.name = "ahci", disks.length <= PORT_COUNT, this.ghc = GHC_AE, this.interrupt_status = 0, this.ports = [];
   for (let i = 0; i < PORT_COUNT; i++)
@@ -5856,20 +5859,21 @@ function AHCIController(cpu, disks) {
     1,
     0,
     0
-  ], this.pci_bars = [void 0, void 0, void 0, void 0, void 0, { size: AHCI_MEM_SIZE }], cpu.io.mmap_register(
+  ], this.pci_bars = [void 0, void 0, void 0, void 0, void 0, { size: AHCI_MEM_SIZE }];
+  let offset = (addr) => (addr >>> 0) - AHCI_MEM_ADDRESS;
+  cpu.io.mmap_register(
     AHCI_MEM_ADDRESS,
     AHCI_MEM_SIZE,
-    (addr) => this.read32(addr & -4) >>> 8 * (addr & 3) & 255,
+    (addr) => this.read32(offset(addr) & -4) >>> 8 * (addr & 3) & 255,
     (addr, value) => {
-      let shift = 8 * (addr & 3);
-      this.write32(addr & -4, this.read32(addr & -4) & ~(255 << shift) | value << shift);
+      let shift = 8 * (addr & 3), register = offset(addr) & -4;
+      this.write32(register, this.read32(register) & ~(255 << shift) | value << shift);
     },
-    (addr) => this.read32(addr),
-    (addr, value) => this.write32(addr, value)
+    (addr) => this.read32(offset(addr)),
+    (addr, value) => this.write32(offset(addr), value)
   ), cpu.devices.pci.register_device(this);
 }
-AHCIController.prototype.read32 = function(addr) {
-  let offset = addr - AHCI_MEM_ADDRESS;
+AHCIController.prototype.read32 = function(offset) {
   if (offset >= HBA_PORTS) {
     let port = this.ports[offset - HBA_PORTS >> 7];
     return port ? port.read(offset & HBA_PORT_SIZE - 1) : 0;
@@ -5891,8 +5895,7 @@ AHCIController.prototype.read32 = function(addr) {
       return "" + h(offset), 32768, 0;
   }
 };
-AHCIController.prototype.write32 = function(addr, value) {
-  let offset = addr - AHCI_MEM_ADDRESS;
+AHCIController.prototype.write32 = function(offset, value) {
   if (offset >= HBA_PORTS) {
     let port = this.ports[offset - HBA_PORTS >> 7];
     port && port.write(offset & HBA_PORT_SIZE - 1, value);
@@ -5921,13 +5924,13 @@ AHCIController.prototype.get_state = function() {
   return [this.ghc, this.interrupt_status, this.ports.map((port) => port.get_state())];
 };
 AHCIController.prototype.set_state = function(state) {
-  this.ghc = state[0], this.interrupt_status = state[1], this.ports.forEach((port, i) => port.set_state(state[2][i])), this.update_irq();
+  this.ghc = state[0], this.interrupt_status = state[1], this.ports.forEach((port, i) => port.set_state(state[2][i]));
 };
 function AHCIPort(controller, index, disk) {
-  this.controller = controller, this.cpu = controller.cpu, this.index = index, this.disk = disk, this.sector_count = disk ? Math.floor(disk.byteLength / SECTOR_SIZE2) : 0, this.running = !1, this.reset();
+  this.controller = controller, this.cpu = controller.cpu, this.index = index, this.disk = disk, this.sector_count = disk ? Math.floor(disk.byteLength / SECTOR_SIZE2) : 0, this.running = !1, this.commands_cancelled = 0, this.command_list_base = 0, this.fis_base = 0, this.reset();
 }
 AHCIPort.prototype.reset = function() {
-  this.command_list_base = 0, this.fis_base = 0, this.interrupt_status = 0, this.interrupt_enable = 0, this.command = CMD_SUD | CMD_POD, this.sata_control = 0, this.sata_error = 0, this.sata_active = 0, this.command_issue = 0, this.task_file = this.disk ? ATA_SR_DRDY2 | ATA_SR_DSC2 : 127;
+  this.cancel_commands(), this.interrupt_status = 0, this.interrupt_enable = 0, this.command = CMD_SUD | CMD_POD, this.sata_control = 0, this.sata_error = 0, this.task_file = this.disk ? ATA_SR_DRDY2 | ATA_SR_DSC2 : 127;
 };
 AHCIPort.prototype.read = function(offset) {
   switch (offset) {
@@ -5975,7 +5978,7 @@ AHCIPort.prototype.write = function(offset, value) {
       this.interrupt_enable = value, this.controller.update_irq();
       break;
     case PORT_CMD:
-      this.command = value & CMD_WRITABLE | (value & CMD_ST ? CMD_CR : 0) | (value & CMD_FRE ? CMD_FR : 0), this.run_next_command();
+      this.command & CMD_ST && !(value & CMD_ST) && this.cancel_commands(), this.command = value & CMD_WRITABLE | (value & CMD_ST ? CMD_CR : 0) | (value & CMD_FRE ? CMD_FR : 0), this.run_next_command();
       break;
     case PORT_SCTL:
       (this.sata_control & 15) === 1 && (value & 15) === 0 && this.disk && (this.task_file = ATA_SR_DRDY2 | ATA_SR_DSC2, this.send_d2h_fis(ATA_SR_DRDY2 | ATA_SR_DSC2, 1)), this.sata_control = value;
@@ -5990,6 +5993,9 @@ AHCIPort.prototype.write = function(offset, value) {
       this.command_issue |= value, this.run_next_command();
       break;
   }
+};
+AHCIPort.prototype.cancel_commands = function() {
+  this.commands_cancelled++, this.running = !1, this.command_issue = 0, this.sata_active = 0;
 };
 AHCIPort.prototype.run_next_command = function() {
   if (this.running || !(this.command & CMD_ST) || !this.command_issue)
@@ -6012,24 +6018,12 @@ AHCIPort.prototype.run_next_command = function() {
     }
     case ATA_CMD_READ_DMA2:
     case ATA_CMD_READ_DMA_EXT2:
-      if (lba + count > this.sector_count) {
-        this.finish(slot, header_addr, 0, ATA_ER_IDNF);
-        break;
-      }
-      this.running = !0, this.disk.get(lba * SECTOR_SIZE2, count * SECTOR_SIZE2, (data) => {
-        this.running = !1, this.finish(slot, header_addr, this.write_to_prdt(table_addr, prdt_length, data), 0);
-      });
-      break;
     case ATA_CMD_WRITE_DMA2:
-    case ATA_CMD_WRITE_DMA_EXT2:
-      if (lba + count > this.sector_count) {
-        this.finish(slot, header_addr, 0, ATA_ER_IDNF);
-        break;
-      }
-      this.running = !0, this.disk.set(lba * SECTOR_SIZE2, this.read_from_prdt(table_addr, prdt_length, count * SECTOR_SIZE2), () => {
-        this.running = !1, this.finish(slot, header_addr, count * SECTOR_SIZE2, 0);
-      });
+    case ATA_CMD_WRITE_DMA_EXT2: {
+      let is_write = command === ATA_CMD_WRITE_DMA2 || command === ATA_CMD_WRITE_DMA_EXT2, regions = this.prdt_entries(table_addr, prdt_length), byte_count = count * SECTOR_SIZE2;
+      lba + count > this.sector_count ? this.finish(slot, header_addr, 0, ATA_ER_IDNF) : regions.reduce((sum, region) => sum + region.length, 0) < byte_count ? this.finish(slot, header_addr, 0, ATA_ER_ABRT2) : this.transfer(slot, header_addr, regions, lba * SECTOR_SIZE2, byte_count, is_write);
       break;
+    }
     case ATA_CMD_FLUSH_CACHE2:
     case ATA_CMD_FLUSH_CACHE_EXT2:
     case ATA_CMD_SET_FEATURES2:
@@ -6045,6 +6039,37 @@ AHCIPort.prototype.run_next_command = function() {
     default:
       "" + this.index + h(command, 2), 32768, this.finish(slot, header_addr, 0, ATA_ER_ABRT2);
   }
+};
+AHCIPort.prototype.transfer = function(slot, header_addr, regions, disk_offset, byte_count, is_write) {
+  let cancelled = this.commands_cancelled, done = 0, region = 0, region_offset = 0, for_each_region = (count, f) => {
+    for (; count > 0; ) {
+      let piece = Math.min(count, regions[region].length - region_offset);
+      f(regions[region].addr + region_offset, piece), count -= piece, region_offset += piece, region_offset === regions[region].length && (region++, region_offset = 0);
+    }
+  }, next = () => {
+    if (cancelled !== this.commands_cancelled)
+      return;
+    if (done === byte_count) {
+      this.running = !1, this.finish(slot, header_addr, byte_count, 0);
+      return;
+    }
+    let count = Math.min(TRANSFER_PIECE_SIZE, byte_count - done), offset = disk_offset + done;
+    if (done += count, is_write) {
+      let data = new Uint8Array(count), at = 0;
+      for_each_region(count, (addr, piece) => {
+        data.set(this.cpu.read_blob(addr, piece), at), at += piece;
+      }), this.disk.set(offset, data, next);
+    } else
+      this.disk.get(offset, count, (data) => {
+        if (cancelled !== this.commands_cancelled)
+          return;
+        let at = 0;
+        for_each_region(count, (addr, piece) => {
+          this.cpu.write_blob(data.subarray(at, at + piece), addr), at += piece;
+        }), next();
+      });
+  };
+  this.running = !0, next();
 };
 AHCIPort.prototype.finish = function(slot, header_addr, byte_count, error) {
   this.cpu.write32(header_addr + 4, byte_count), this.task_file = error ? ATA_SR_DRDY2 | ATA_SR_ERR2 | error << 8 : ATA_SR_DRDY2 | ATA_SR_DSC2, this.command_issue &= ~(1 << slot), this.send_d2h_fis(this.task_file & 255, error), error && (this.interrupt_status |= IS_TFES), this.controller.update_irq(), this.run_next_command();
@@ -6083,16 +6108,6 @@ AHCIPort.prototype.write_to_prdt = function(table_addr, prdt_length, data) {
     this.cpu.write_blob(data.subarray(offset, offset + count), addr), offset += count;
   }
   return offset;
-};
-AHCIPort.prototype.read_from_prdt = function(table_addr, prdt_length, length) {
-  let data = new Uint8Array(length), offset = 0;
-  for (let entry of this.prdt_entries(table_addr, prdt_length)) {
-    let count = Math.min(entry.length, length - offset);
-    if (count <= 0)
-      break;
-    data.set(this.cpu.read_blob(entry.addr, count), offset), offset += count;
-  }
-  return data;
 };
 AHCIPort.prototype.identify = function() {
   let data = new Uint16Array(256), set_string = (word, length, string) => {
@@ -8886,7 +8901,7 @@ CPU23.prototype.zero_memory = function(addr, length) {
 };
 CPU23.prototype.ram_save_changed = function(store, max_extents) {
   for (let saved = 0; saved < max_extents; ) {
-    let count = this.ram_take_dirty();
+    let count = this.ram_take_dirty(max_extents - saved);
     if (count === 0)
       return !0;
     let list = new Uint32Array(this.wasm_memory.buffer, this.ram_dirty_list(), 2 * count);
@@ -8966,7 +8981,7 @@ CPU23.prototype.wasm_patch = function() {
     let f = get_optional_import(name);
     return console.assert(f, "Missing import: " + name), f;
   };
-  this.reset_cpu = get_import("reset_cpu"), this.getiopl = get_import("getiopl"), this.get_eflags = get_import("get_eflags"), this.handle_irqs = get_import("handle_irqs"), this.main_loop = get_import("main_loop"), this.set_jit_config = get_import("set_jit_config"), this.read8 = get_import("guest_read8"), this.read16 = get_import("guest_read16"), this.read32s = get_import("guest_read32s"), this.write8 = get_import("guest_write8"), this.write16 = get_import("guest_write16"), this.write32 = get_import("guest_write32"), this.in_mapped_range = get_import("in_mapped_range"), this.fpu_load_tag_word = get_import("fpu_load_tag_word"), this.fpu_load_status_word = get_import("fpu_load_status_word"), this.fpu_get_sti_f64 = get_import("fpu_get_sti_f64"), this.translate_address_system_read = get_import("translate_address_system_read_js"), this.get_seg_cs = get_import("get_seg_cs"), this.get_real_eip = get_import("get_real_eip"), this.clear_tlb = get_import("clear_tlb"), this.full_clear_tlb = get_import("full_clear_tlb"), this.update_state_flags = get_import("update_state_flags"), this.set_tsc = get_import("set_tsc"), this.store_current_tsc = get_import("store_current_tsc"), this.set_cpuid_level = get_import("set_cpuid_level"), this.device_raise_irq = get_import("device_raise_irq"), this.device_lower_irq = get_import("device_lower_irq"), this.apic_timer = get_import("apic_timer"), this.smp_init = get_import("smp_init"), this.smp_state_addr = get_import("smp_state_addr"), this.smp_state_size = get_import("smp_state_size"), this.jit_clear_cache = get_import("jit_clear_cache_js"), this.jit_dirty_cache = get_import("jit_dirty_cache"), this.codegen_finalize_finished = get_import("codegen_finalize_finished"), this.jit_unit_description = get_import("jit_unit_description"), this.allocate_memory = get_import("allocate_memory"), this.is_memory_zeroed = get_import("is_memory_zeroed"), this.ram_init = get_import("ram_init"), this.ram_host = get_import("ram_host"), this.ram_restore = get_import("ram_restore"), this.ram_stored_bitmap = get_import("ram_stored_bitmap"), this.ram_take_dirty = get_import("ram_take_dirty"), this.ram_dirty_list = get_import("ram_dirty_list"), this.ram_stats = get_import("ram_stats"), this.ram_writes_synced = get_import("ram_writes_synced"), this.set_main_loop_instructions = get_import("set_main_loop_instructions"), this.svga_allocate_memory = get_import("svga_allocate_memory"), this.svga_allocate_dest_buffer = get_import("svga_allocate_dest_buffer"), this.svga_fill_pixel_buffer = get_import("svga_fill_pixel_buffer"), this.svga_fill_pixel_buffer_8bpp = get_import("svga_fill_pixel_buffer_8bpp"), this.svga_palette_get_ptr = get_import("svga_palette_get_ptr"), this.svga_mark_dirty = get_import("svga_mark_dirty"), this.svga_unsaved_bitmap = get_import("svga_unsaved_bitmap"), this.get_pic_addr_master = get_import("get_pic_addr_master"), this.get_pic_addr_slave = get_import("get_pic_addr_slave"), this.get_apic_addr = get_import("get_apic_addr"), this.get_ioapic_addr = get_import("get_ioapic_addr"), this.zstd_create_ctx = get_import("zstd_create_ctx"), this.zstd_get_src_ptr = get_import("zstd_get_src_ptr"), this.zstd_free_ctx = get_import("zstd_free_ctx"), this.zstd_read = get_import("zstd_read"), this.zstd_read_free = get_import("zstd_read_free");
+  this.reset_cpu = get_import("reset_cpu"), this.getiopl = get_import("getiopl"), this.get_eflags = get_import("get_eflags"), this.handle_irqs = get_import("handle_irqs"), this.main_loop = get_import("main_loop"), this.set_jit_config = get_import("set_jit_config"), this.read8 = get_import("guest_read8"), this.read16 = get_import("guest_read16"), this.read32s = get_import("guest_read32s"), this.write8 = get_import("guest_write8"), this.write16 = get_import("guest_write16"), this.write32 = get_import("guest_write32"), this.in_mapped_range = get_import("in_mapped_range"), this.fpu_load_tag_word = get_import("fpu_load_tag_word"), this.fpu_load_status_word = get_import("fpu_load_status_word"), this.fpu_get_sti_f64 = get_import("fpu_get_sti_f64"), this.translate_address_system_read = get_import("translate_address_system_read_js"), this.get_seg_cs = get_import("get_seg_cs"), this.get_real_eip = get_import("get_real_eip"), this.clear_tlb = get_import("clear_tlb"), this.full_clear_tlb = get_import("full_clear_tlb"), this.update_state_flags = get_import("update_state_flags"), this.set_tsc = get_import("set_tsc"), this.store_current_tsc = get_import("store_current_tsc"), this.set_cpuid_level = get_import("set_cpuid_level"), this.device_raise_irq = get_import("device_raise_irq"), this.device_lower_irq = get_import("device_lower_irq"), this.apic_timer = get_import("apic_timer"), this.smp_init = get_import("smp_init"), this.smp_state_addr = get_import("smp_state_addr"), this.smp_state_size = get_import("smp_state_size"), this.jit_clear_cache = get_import("jit_clear_cache_js"), this.jit_dirty_cache = get_import("jit_dirty_cache"), this.codegen_finalize_finished = get_import("codegen_finalize_finished"), this.jit_unit_description = get_import("jit_unit_description"), this.allocate_memory = get_import("allocate_memory"), this.is_memory_zeroed = get_import("is_memory_zeroed"), this.ram_init = get_import("ram_init"), this.ram_host = get_import("ram_host"), this.ram_restore = get_import("ram_restore"), this.ram_stored_bitmap = get_import("ram_stored_bitmap"), this.ram_take_dirty = get_import("ram_take_dirty"), this.ram_dirty_list = get_import("ram_dirty_list"), this.ram_stats = get_import("ram_stats"), this.ram_writes_synced = get_import("ram_writes_synced"), this.set_main_loop_work = get_import("set_main_loop_work"), this.get_extra_work_ptr = get_import("get_extra_work_ptr"), this.svga_allocate_memory = get_import("svga_allocate_memory"), this.svga_allocate_dest_buffer = get_import("svga_allocate_dest_buffer"), this.svga_fill_pixel_buffer = get_import("svga_fill_pixel_buffer"), this.svga_fill_pixel_buffer_8bpp = get_import("svga_fill_pixel_buffer_8bpp"), this.svga_palette_get_ptr = get_import("svga_palette_get_ptr"), this.svga_mark_dirty = get_import("svga_mark_dirty"), this.svga_unsaved_bitmap = get_import("svga_unsaved_bitmap"), this.get_pic_addr_master = get_import("get_pic_addr_master"), this.get_pic_addr_slave = get_import("get_pic_addr_slave"), this.get_apic_addr = get_import("get_apic_addr"), this.get_ioapic_addr = get_import("get_ioapic_addr"), this.zstd_create_ctx = get_import("zstd_create_ctx"), this.zstd_get_src_ptr = get_import("zstd_get_src_ptr"), this.zstd_free_ctx = get_import("zstd_free_ctx"), this.zstd_read = get_import("zstd_read"), this.zstd_read_free = get_import("zstd_read_free");
 };
 CPU23.prototype.jit_force_generate = function(addr) {
   if (!this.jit_force_generate_unsafe) {
@@ -9008,6 +9023,9 @@ CPU23.prototype.get_state_smp = function() {
   ];
 };
 CPU23.prototype.set_state_smp = function(state) {
+  let cpu_count = new DataView(state[0].buffer, state[0].byteOffset).getUint32(0, !0);
+  if (cpu_count !== this.cpu_count)
+    throw new Error("Cpu count mismatch. we=" + this.cpu_count + " state=" + cpu_count);
   new Uint8Array(this.wasm_memory.buffer, this.smp_state_addr(), this.smp_state_size()).set(state[0]), new Uint8Array(this.wasm_memory.buffer, this.get_apic_addr() + 184, state[1].length).set(state[1]);
 };
 CPU23.prototype.get_state_ioapic = function() {
@@ -9020,7 +9038,11 @@ CPU23.prototype.set_state = function(state) {
     let ide_config = [[void 0, void 0], [void 0, void 0]];
     state[56] ? ide_config[0][0] = { is_cdrom: !0, buffer: this.devices.cdrom.buffer } : ide_config[0][0] = { is_cdrom: !1, buffer: this.devices.ide.primary.master.buffer }, this.devices.ide = new IDEController(this, this.devices.ide.bus, ide_config), this.devices.cdrom = state[56] ? this.devices.ide.primary.master : void 0, this.devices.ide.primary.set_state(state[56] || state[57]);
   } else state[85] && this.devices.ide.set_state(state[85]);
-  if (this.devices.pci && this.devices.pci.set_state(state[48]), this.devices.pit && this.devices.pit.set_state(state[58]), this.devices.net && this.devices.net.set_state(state[59]), this.set_state_pic(state[60]), this.devices.sb16 && this.devices.sb16.set_state(state[61]), this.devices.uart1 && this.devices.uart1.set_state(state[79]), this.devices.uart2 && this.devices.uart2.set_state(state[80]), this.devices.uart3 && this.devices.uart3.set_state(state[81]), this.devices.virtio_console && this.devices.virtio_console.set_state(state[82]), this.devices.virtio_net && this.devices.virtio_net.set_state(state[83]), this.devices.virtio_balloon && this.devices.virtio_balloon.set_state(state[84]), this.devices.vmware && state[89] && this.devices.vmware.set_state(state[89]), this.devices.parallel0 && state[90] && this.devices.parallel0.set_state(state[90]), this.devices.parallel1 && state[91] && this.devices.parallel1.set_state(state[91]), this.devices.ahci && state[94] && this.devices.ahci.set_state(state[94]), state[95] && this.set_state_smp(state[95]), this.fw_value = state[62], state[63] && this.set_state_ioapic(state[63]), this.tss_size_32[0] = state[64], this.reg_xmm32s.set(state[66]), this.fpu_st.set(state[67]), this.fpu_stack_empty[0] = state[68], this.fpu_stack_ptr[0] = state[69], this.fpu_control_word[0] = state[70], this.fpu_ip[0] = state[71], this.fpu_ip_selector[0] = state[72], this.fpu_dp[0] = state[73], this.fpu_dp_selector[0] = state[74], this.fpu_opcode[0] = state[75], state[86] !== void 0 && (this.last_result = state[86]), state[87] !== void 0 && (this.fpu_status_word = state[87]), state[88] !== void 0 && (this.mxcsr = state[88]), !this.ram_store) {
+  if (this.devices.pci && this.devices.pci.set_state(state[48]), this.devices.pit && this.devices.pit.set_state(state[58]), this.devices.net && this.devices.net.set_state(state[59]), this.set_state_pic(state[60]), this.devices.sb16 && this.devices.sb16.set_state(state[61]), this.devices.uart1 && this.devices.uart1.set_state(state[79]), this.devices.uart2 && this.devices.uart2.set_state(state[80]), this.devices.uart3 && this.devices.uart3.set_state(state[81]), this.devices.virtio_console && this.devices.virtio_console.set_state(state[82]), this.devices.virtio_net && this.devices.virtio_net.set_state(state[83]), this.devices.virtio_balloon && this.devices.virtio_balloon.set_state(state[84]), this.devices.vmware && state[89] && this.devices.vmware.set_state(state[89]), this.devices.parallel0 && state[90] && this.devices.parallel0.set_state(state[90]), this.devices.parallel1 && state[91] && this.devices.parallel1.set_state(state[91]), this.devices.ahci && state[94] && this.devices.ahci.set_state(state[94]), state[95])
+    this.set_state_smp(state[95]);
+  else if (this.cpu_count > 1)
+    throw new Error("Cpu count mismatch. we=" + this.cpu_count + " state=1");
+  if (this.fw_value = state[62], state[63] && this.set_state_ioapic(state[63]), this.tss_size_32[0] = state[64], this.reg_xmm32s.set(state[66]), this.fpu_st.set(state[67]), this.fpu_stack_empty[0] = state[68], this.fpu_stack_ptr[0] = state[69], this.fpu_control_word[0] = state[70], this.fpu_ip[0] = state[71], this.fpu_ip_selector[0] = state[72], this.fpu_dp[0] = state[73], this.fpu_dp_selector[0] = state[74], this.fpu_opcode[0] = state[75], state[86] !== void 0 && (this.last_result = state[86]), state[87] !== void 0 && (this.fpu_status_word = state[87]), state[88] !== void 0 && (this.mxcsr = state[88]), !this.ram_store) {
     let bitmap = new Bitmap(state[78].buffer), packed_memory = state[77];
     this.unpack_memory(bitmap, packed_memory);
   }
@@ -12469,9 +12491,12 @@ function V86(options) {
   })), wasm_fn({ env: wasm_shared_funcs }).then((exports) => {
     wasm_memory = exports.memory, exports.rust_init();
     let emulator = this.v86 = new v86(this.emulator_bus, { exports, wasm_table });
-    cpu = emulator.cpu, options.yield && (emulator.yield = (t, tick) => options.yield(t, () => emulator.yield_callback(tick))), this.continue_init(emulator, options);
-  }), this.zstd_worker = null, this.zstd_worker_request_id = 0;
+    return cpu = emulator.cpu, options.yield && (emulator.yield = (t, tick) => options.yield(t, () => emulator.yield_callback(tick))), options.yield || this.bus.register("acpi-power-off", () => this.stop(), this), this.continue_init(emulator, options);
+  }).catch((error) => this.load_failed(error)), this.zstd_worker = null, this.zstd_worker_request_id = 0;
 }
+V86.prototype.load_failed = function(error) {
+  this.emulator_bus.send("emulator-load-failed", error);
+};
 V86.prototype.continue_init = async function(emulator, options) {
   this.bus.register("emulator-stopped", function() {
     this.cpu_is_running = !1, this.screen_adapter.pause();
@@ -12596,7 +12621,7 @@ V86.prototype.continue_init = async function(emulator, options) {
   }
   var starter = this, total = files_to_load.length, cont = function(index) {
     if (index === total) {
-      setTimeout(done.bind(this), 0);
+      setTimeout(() => done.call(this).catch((error) => this.load_failed(error)), 0);
       return;
     }
     var f = files_to_load[index];

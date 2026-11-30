@@ -26,7 +26,6 @@ export class Display implements ScreenAdapter {
   private rects: Rect[] = [];
   private pixels = new Uint8Array(0);
   private pixelBytes = 0;
-  private sequence = 0;
 
   private columns = 0;
   private rows = 0;
@@ -65,13 +64,11 @@ export class Display implements ScreenAdapter {
   }
 
   private frame(keyframe: boolean, rects: Rect[], rgb: Uint8Array): Message {
-    this.sequence = (this.sequence + 1) >>> 0;
     return {
       type: "frame",
       keyframe,
       width: this.width,
       height: this.height,
-      sequence: this.sequence,
       rects,
       pixels: deflateRawSync(rgb, DEFLATE),
     };
@@ -97,6 +94,10 @@ export class Display implements ScreenAdapter {
         layer.image_data.data.byteLength >> 2,
       );
       const stride = layer.image_data.width;
+      // The part of the layer that is on the screen and in the buffer: a guest that pans puts
+      // layers partly outside
+      const left = Math.max(0, -layer.screen_x, -layer.buffer_x);
+      const top = Math.max(0, -layer.screen_y, -layer.buffer_y);
       const width = Math.min(layer.buffer_width, this.width - layer.screen_x, stride - layer.buffer_x);
       const height = Math.min(
         layer.buffer_height,
@@ -104,35 +105,28 @@ export class Display implements ScreenAdapter {
         layer.image_data.height - layer.buffer_y,
       );
 
-      for (let bandY = 0; bandY < height; bandY += TILE_HEIGHT) {
+      for (let bandY = top; bandY < height; bandY += TILE_HEIGHT) {
         const bandHeight = Math.min(TILE_HEIGHT, height - bandY);
+        const sourceAt = (layer.buffer_y + bandY) * stride + layer.buffer_x;
+        const y = layer.screen_y + bandY;
+        // Tiles that changed and lie next to each other go out as one rect
         let runStart = -1;
+        const endRun = (end: number) => {
+          if (runStart < 0) return;
+          const rect = { x: layer.screen_x + runStart, y, width: end - runStart, height: bandHeight };
+          this.take(source, sourceAt + runStart, stride, rect);
+          runStart = -1;
+        };
 
-        for (let tileX = 0; tileX <= width; tileX += TILE_WIDTH) {
+        for (let tileX = left; tileX < width; tileX += TILE_WIDTH) {
           const tileWidth = Math.min(TILE_WIDTH, width - tileX);
-          const changed =
-            tileWidth > 0 &&
-            this.tileDiffers(
-              source,
-              (layer.buffer_y + bandY) * stride + layer.buffer_x + tileX,
-              stride,
-              (layer.screen_y + bandY) * this.width + layer.screen_x + tileX,
-              tileWidth,
-              bandHeight,
-            );
-
-          if (changed && runStart < 0) {
-            runStart = tileX;
-          } else if (!changed && runStart >= 0) {
-            this.take(
-              source,
-              (layer.buffer_y + bandY) * stride + layer.buffer_x + runStart,
-              stride,
-              { x: layer.screen_x + runStart, y: layer.screen_y + bandY, width: tileX - runStart, height: bandHeight },
-            );
-            runStart = -1;
+          if (this.tileDiffers(source, sourceAt + tileX, stride, y * this.width + layer.screen_x + tileX, tileWidth, bandHeight)) {
+            if (runStart < 0) runStart = tileX;
+          } else {
+            endRun(tileX);
           }
         }
+        endRun(width);
       }
     }
   }

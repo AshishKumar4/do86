@@ -37,30 +37,45 @@ const run = crypto.randomUUID().slice(0, 6);
 const out = new URL("../.scratch/e2e/", import.meta.url).pathname;
 const bootSeconds = Number(options.seconds);
 
-/** What a system shows when it has booted: text on the screen or the serial port, or a graphical mode. */
-const BOOTED: Record<string, { screen?: RegExp; serial?: RegExp; graphicalWidth?: number }> = {
+const ENTER = 0x1c;
+const KEY_B = 0x30;
+
+/**
+ * What a system shows when it has booted: text on the screen or the serial port, or a graphical
+ * mode. `keys`: what to press when the screen shows a boot menu.
+ */
+const BOOTED: Record<
+  string,
+  { screen?: RegExp; serial?: RegExp; graphicalWidth?: number; keys?: Array<{ when: RegExp; scancode: number }> }
+> = {
   kolibri: { graphicalWidth: 800 },
   linux: { serial: /~% $/ },
   freedos: { screen: /A:\\>|FreeDOS/ },
   aqeous: { graphicalWidth: 800 },
   reactos: { graphicalWidth: 640 },
-  haiku: { graphicalWidth: 640 },
+  haiku: { graphicalWidth: 640, keys: [{ when: /Select an OS from the menu/, scancode: ENTER }] },
   serenity: { graphicalWidth: 640 },
-  dsl: { graphicalWidth: 640 },
-  tinycore: { graphicalWidth: 640 },
-  slitaz: { graphicalWidth: 640 },
-  linux4: { screen: /[#$] $|login:/m },
+  dsl: { graphicalWidth: 800, keys: [{ when: /boot:/, scancode: ENTER }] },
+  tinycore: { graphicalWidth: 800, keys: [{ when: /boot:\s*$/, scancode: ENTER }] },
+  slitaz: { graphicalWidth: 800 },
+  linux4: { serial: /~% $/ },
   openbsd: { screen: /login:/ },
   netbsd: { screen: /login:/ },
   freebsd: { screen: /login:/ },
   plan9: { graphicalWidth: 640 },
-  minix: { screen: /login:/ },
+  minix: { screen: /login:/, keys: [{ when: /Choose an option/, scancode: ENTER }] },
   helenos: { graphicalWidth: 640 },
-  redox: { graphicalWidth: 640 },
-  toaruos: { graphicalWidth: 640 },
-  tilck: { screen: /[#$] |Tilck/ },
+  redox: { graphicalWidth: 640, keys: [{ when: /Arrow keys and enter select mode/, scancode: ENTER }] },
+  toaruos: { graphicalWidth: 640, keys: [{ when: /Press <Enter>/, scancode: ENTER }] },
+  tilck: {
+    screen: /[#$] $/m,
+    keys: [
+      { when: /b\) Boot\s+>$/, scancode: KEY_B },
+      { when: /b\) Boot\s+> b$/, scancode: ENTER },
+    ],
+  },
   mikeos: { screen: /MikeOS/ },
-  elks: { screen: /login:|ELKS/ },
+  elks: { screen: /login:|# $/m },
 };
 
 const api = (id: string, action = "") => `https://${host}/api/machines/${id}${action && `/${action}`}`;
@@ -81,11 +96,14 @@ class Viewer {
   private rows = 0;
   private cells = new Uint8Array(0);
   private socket: WebSocket | null = null;
+  /** The test closed the connection itself. */
+  private closed = false;
   private readonly startedAt = Date.now();
 
   constructor(readonly id: string) {}
 
   connect(): Promise<void> {
+    this.closed = false;
     const socket = new WebSocket(`wss://${host}/api/machines/${this.id}/socket`);
     socket.binaryType = "arraybuffer";
     this.socket = socket;
@@ -97,7 +115,11 @@ class Viewer {
     socket.addEventListener("error", () => opened.reject(new Error(`${this.id}: the WebSocket failed`)));
     socket.addEventListener("close", (event) => {
       this.note(`closed ${event.code} ${event.reason}`);
-      if (this.socket === socket) this.state = "disconnected";
+      if (this.socket !== socket) return;
+      // Like the browser: a machine that stopped or failed stays so, any other connection comes back
+      const reconnect = !this.closed && this.state !== "stopped" && this.state !== "failed";
+      this.state = "disconnected";
+      if (reconnect) setTimeout(() => void this.connect().catch(() => {}), 500);
     });
     socket.addEventListener("message", (event) => {
       if (event.data instanceof ArrayBuffer) this.receive(new Uint8Array(event.data));
@@ -106,6 +128,7 @@ class Viewer {
   }
 
   close(): void {
+    this.closed = true;
     this.socket?.close();
     this.socket = null;
   }
@@ -149,7 +172,7 @@ class Viewer {
             at += rect.width * 3;
           }
         }
-        this.send({ type: "ack", sequence: message.sequence });
+        this.send({ type: "ack" });
         break;
       }
       case "text":
@@ -157,6 +180,7 @@ class Viewer {
         this.columns = message.columns;
         this.rows = message.rows;
         this.cells = inflateRawSync(message.cells);
+        this.send({ type: "ack" });
         break;
     }
   }
@@ -272,7 +296,15 @@ async function test(os: string): Promise<Result> {
 
     const expected = BOOTED[os] ?? {};
     const startedAt = Date.now();
+    let keyAt = 0;
     const booted = await viewer.until(() => {
+      // A key for the menu on the screen, again every few seconds while the menu stays
+      const key = (expected.keys ?? []).find(({ when }) => when.test(viewer.screenText()));
+      if (key && Date.now() - keyAt > 5000) {
+        keyAt = Date.now();
+        viewer.send({ type: "key", down: true, scancode: key.scancode });
+        viewer.send({ type: "key", down: false, scancode: key.scancode });
+      }
       if (expected.serial) return expected.serial.test(viewer.serial);
       if (expected.screen) return expected.screen.test(viewer.screenText());
       return viewer.graphical && viewer.width >= (expected.graphicalWidth ?? 640) && viewer.litFraction() > 0.2;
@@ -281,28 +313,31 @@ async function test(os: string): Promise<Result> {
       ? `${viewer.width}x${viewer.height}, ${Math.round(viewer.litFraction() * 100)}% lit`
       : "text";
     check("boot", booted, `after ${Math.round((Date.now() - startedAt) / 1000)} s, ${mode}, state ${viewer.state}`);
-    const real = (Date.now() - startedAt) / 1000;
-    const uptime = viewer.stats?.uptimeSeconds ?? 0;
-    check("clock", Math.abs(uptime - real) < Math.max(2, real * 0.1), `machine ${uptime.toFixed(1)} s, real ${real.toFixed(1)} s`);
+    // The clock of the machine against this one, over ten seconds
+    const uptimeBefore = viewer.stats?.uptimeSeconds ?? 0;
+    const clockAt = Date.now();
+    await sleep(10_000);
+    const passed = (viewer.stats?.uptimeSeconds ?? 0) - uptimeBefore;
+    const real = (Date.now() - clockAt) / 1000;
+    check("clock", Math.abs(passed - real) < 1.5, `${passed.toFixed(1)} s passed in the machine in ${real.toFixed(1)} s`);
 
     if (os === "linux" && booted && options.only !== "boot") {
       const answer = await viewer.shell("echo do86-$((6*7))", /do86-42/, 20);
       check("serial shell", answer !== null, "echo over the serial port");
 
-      const dhcp = await viewer.shell("udhcpc -i eth0 -n -q 2>&1 | tail -n 2; echo dhcp-$?", /dhcp-\d+/, 40);
-      check("dhcp", dhcp !== null && /dhcp-0/.test(dhcp), dhcp?.trim().split("\n").slice(-3).join(" | ") ?? "no answer");
+      const dhcp = await viewer.shell("udhcpc -i eth0 -n -q >/dev/null 2>&1; echo dhcp-$?", /dhcp-\d+/, 40);
+      check("dhcp", dhcp !== null && /dhcp-0/.test(dhcp), "udhcpc got a lease");
       const http = await viewer.shell("wget -q -O - http://example.com | grep -c 'Example Domain'; echo http-$?", /http-\d+/, 40);
       check("http", http !== null && /http-0/.test(http), http?.trim().split("\n").slice(-2).join(" | ") ?? "no answer");
-      // A public echo service on a port that is not HTTP: the guest's connection is a socket of the Worker
-      const tcp = await viewer.shell("echo quit | nc -w 10 tcpbin.com 4242; echo tcp-$?", /tcp-\d+/, 40);
-      check("tcp socket", tcp !== null && /quit[\s\S]*tcp-0/.test(tcp), tcp?.trim().split("\n").slice(-2).join(" | ") ?? "no answer");
+      // A server that answers on every port: this one is not 80, so the connection is a socket of the Worker
+      const tcp = await viewer.shell("wget -q -O - http://portquiz.net:8080 | grep -c 'Port test successful'; echo tcp-$?", /tcp-\d+/, 40);
+      check("tcp socket", tcp !== null && /tcp-0/.test(tcp), tcp?.trim().split("\n").slice(-2).join(" | ") ?? "no answer");
 
       // Save and stop, then continue: the shell still has the variable and the file in RAM
       await viewer.shell(`MARK=${run}; echo ${run} > /tmp/mark; echo set-$?`, /set-0/, 10);
       const uptimeBefore = viewer.stats?.uptimeSeconds ?? 0;
       await act(id, "sleep");
       await viewer.until(() => viewer.state === "disconnected", 30);
-      viewer.close();
       await viewer.connect();
       const restored = await viewer.until(() => viewer.state === "running", 60);
       const restoring = viewer.statuses.some((status) => status.includes("restoring"));
@@ -311,21 +346,25 @@ async function test(os: string): Promise<Result> {
       check("memory after restore", mark !== null, "shell variable and file in RAM");
 
       // Load the engine again with the modules that the JIT generated
-      await viewer.shell("i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; echo loop-$i", /loop-20000/, 120);
+      const loop = "i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; echo loop-$i";
+      await viewer.shell(loop, /loop-20000/, 120);
+      const interpretedAt = Date.now();
+      await viewer.shell(loop, /loop-20000/, 120);
+      const interpretedMs = Date.now() - interpretedAt;
       const before = viewer.stats;
       await act(id, "optimize");
-      await viewer.until(() => viewer.state === "disconnected", 30);
-      viewer.close();
-      await viewer.connect();
       await viewer.until(() => viewer.state === "running" && (viewer.stats?.generation ?? 0) > (before?.generation ?? 0), 60);
-      await viewer.shell("i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; echo loop-$i", /loop-20000/, 120);
+      await viewer.shell(loop, /loop-20000/, 120);
+      const compiledAt = Date.now();
+      await viewer.shell(loop, /loop-20000/, 120);
+      const compiledMs = Date.now() - compiledAt;
       await sleep(2000);
       const after = viewer.stats;
       check(
         "jit",
         (after?.jitModulesLoaded ?? 0) > 0 && (after?.jitHits ?? 0) > 0,
         `generation ${before?.generation} -> ${after?.generation}, loaded ${after?.jitModulesLoaded}, used ${after?.jitHits}, missing ${after?.jitMisses}, ` +
-          `${((before?.instructionsPerSecond ?? 0) / 1e6).toFixed(1)} -> ${((after?.instructionsPerSecond ?? 0) / 1e6).toFixed(1)} MIPS`,
+          `a shell loop took ${interpretedMs} ms before and ${compiledMs} ms after`,
       );
     }
   } catch (error) {

@@ -28,12 +28,13 @@ export async function connectTcp(socket: Socket, env: Env): Promise<void> {
     lineEnd = received.indexOf(0x0a);
   }
 
-  const target = lineEnd < 0 ? null : TARGET.exec(new TextDecoder().decode(received.subarray(0, lineEnd)).trim());
-  if (!target || target[1] === undefined) {
+  const line = lineEnd < 0 || lineEnd > MAX_LINE_BYTES ? "" : new TextDecoder().decode(received.subarray(0, lineEnd));
+  const target = TARGET.exec(line.trim());
+  const port = target?.[2] === undefined ? null : Number(target[2]);
+  if (!target || target[1] === undefined || (port !== null && (port < 1 || port > 65535))) {
     await say("Expected the name of a machine, or name:port.\r\n");
     return socket.close();
   }
-  const port = target[2] === undefined ? null : Number(target[2]);
   const rest = received.subarray(lineEnd + 1);
 
   // What came after the first line, then everything that follows

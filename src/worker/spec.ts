@@ -24,6 +24,12 @@ const mediaSource: z.ZodType<MediaSource> = z.discriminatedUnion("kind", [
   }),
 ]);
 
+/** A kernel or ramdisk is read before the emulator, which has the decompressor, is loaded. */
+const loadedSource = mediaSource.refine(
+  (source) => source.kind !== "parts" || !source.extension.endsWith(".zst"),
+  "A kernel or ramdisk cannot be a compressed split image",
+);
+
 const machineSpec: z.ZodType<MachineSpec> = z.object({
   name: z.string().min(1).max(60),
   memoryMb: z.int().min(SPEC_LIMITS.memoryMb.min).max(SPEC_LIMITS.memoryMb.max),
@@ -39,8 +45,8 @@ const machineSpec: z.ZodType<MachineSpec> = z.object({
   kernel: z
     .object({
       format: z.enum(["multiboot", "bzimage"]),
-      image: mediaSource,
-      initrd: mediaSource.optional(),
+      image: loadedSource,
+      initrd: loadedSource.optional(),
       commandLine: z.string().max(1000).optional(),
     })
     .optional(),

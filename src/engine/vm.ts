@@ -16,7 +16,7 @@ import vgabios from "./vgabios.bin";
 import v86Wasm from "./v86.wasm";
 
 /** Guest RAM that stays in the memory of the isolate. The rest of it is paged from the store. */
-const RAM_POOL_BYTES = 64 * 1024 * 1024;
+const RAM_POOL_BYTES = 128 * 1024 * 1024;
 
 /** A turn runs the guest for about this long before other events get their chance. */
 const TURN_MS = 6;
@@ -26,6 +26,8 @@ const TURN_INSTRUCTIONS_MAX = 1_000_000;
  * The sleep of a guest that has nothing to do. Devices wake it earlier. A timer shorter than a
  * millisecond would fire at once without the clock moving, and the guest would wait forever.
  */
+/** Input that arrives while the machine is saved is kept up to this many messages. */
+const HELD_INPUT_MAX = 256;
 const IDLE_MS_MIN = 1;
 const IDLE_MS_MAX = 100;
 /**
@@ -107,26 +109,31 @@ export class Machine {
     this.jit = parts.jit;
   }
 
-  /** Boot the machine, or continue it from its last checkpoint. */
+  /**
+   * Boot the machine, or continue it from its last checkpoint. `fresh`: boot it with the disks
+   * of its last checkpoint and nothing else.
+   */
   static async start(
     storage: DurableObjectStorage,
     spec: MachineSpec,
     bucket: ImageBucket,
     generation: number,
     events: MachineEvents,
+    fresh: boolean,
   ): Promise<Machine> {
     const store = new BlockStore(storage);
     const media = new Media(bucket);
     const specText = JSON.stringify(spec);
 
     const saved = store.record<Checkpoint>(CHECKPOINT);
-    const restorable = saved !== undefined && saved.spec === specText && !saved.poweredOff;
+    const restorable = saved !== undefined && saved.spec === specText && !saved.poweredOff && !fresh;
     if (saved && !restorable) {
       // A machine that was switched off or changed keeps its disks and nothing else
       store.discard(CHECKPOINT, [Kind.ram, Kind.video, Kind.state]);
     }
     events.status(restorable ? "restoring" : "starting", spec.name);
 
+    const parts: { display?: Display; network?: Network; machine?: Machine } = {};
     const sizes = store.record<Partial<Record<Drive, number>>>("media-sizes") ?? {};
     const disks: Partial<Record<Drive, Disk>> = {};
     for (const [index, drive] of DRIVES.entries()) {
@@ -134,7 +141,7 @@ export class Machine {
       if (!source) continue;
       const size = (sizes[drive] ??= await media.size(source));
       disks[drive] = new Disk(store, Kind.disk + index, source, size, media, (error) =>
-        events.status("failed", `Reading the ${drive} image failed: ${error.message}`),
+        parts.machine?.fail(`Reading the ${drive} image failed: ${error.message}`),
       );
     }
     storage.kv.put("media-sizes", sizes);
@@ -142,8 +149,8 @@ export class Machine {
     const kernel = spec.kernel && (await media.readAll(spec.kernel.image));
     const initrd = spec.kernel?.initrd && (await media.readAll(spec.kernel.initrd));
 
-    const parts: { display?: Display; network?: Network; machine?: Machine; clock?: Clock } = {};
     const jit = new Jit();
+    const clock = new Clock(restorable ? saved.clockMs : 0);
     const loaded = Promise.withResolvers<void>();
 
     const emulator = new V86({
@@ -169,7 +176,7 @@ export class Machine {
       bzimage: spec.kernel?.format === "bzimage" && kernel ? { buffer: kernel } : undefined,
       initrd: initrd ? { buffer: initrd } : undefined,
       cmdline: spec.kernel?.commandLine,
-      microtick: () => parts.clock?.now() ?? 0,
+      microtick: clock.now,
       yield: (idleMs, resume) => parts.machine?.yielded(idleMs, resume),
       ram_store: {
         load: (extent, into) => store.read(Kind.ram, extent, into),
@@ -181,22 +188,20 @@ export class Machine {
     });
     media.decompress = (size, compressed) => emulator.zstd_decompress(size, compressed);
     emulator.add_listener("emulator-loaded", () => loaded.resolve());
+    emulator.add_listener("emulator-load-failed", (error) => loaded.reject(error));
     await loaded.promise;
 
     const cpu = emulator.v86.cpu;
     if (!parts.display) throw new Error("The emulator did not create its screen");
 
-    const counterAt = cpu.instruction_counter.byteOffset;
-    let counter = new Uint32Array(cpu.wasm_memory.buffer, counterAt, 1);
-    const clock = new Clock(
-      () => {
-        // The memory moves when it grows
-        if (counter.length === 0) counter = new Uint32Array(cpu.wasm_memory.buffer, counterAt, 1);
-        return counter[0] ?? 0;
-      },
-      restorable ? saved.clockMs : 0,
-    );
-    parts.clock = clock;
+    // Instructions, and the extra work that some of them are. The memory moves when it grows
+    const instructionsAt = cpu.instruction_counter.byteOffset;
+    const extraWorkAt = cpu.get_extra_work_ptr();
+    let memory = new Uint32Array(cpu.wasm_memory.buffer);
+    clock.attach(() => {
+      if (memory.length === 0) memory = new Uint32Array(cpu.wasm_memory.buffer);
+      return (memory[instructionsAt >> 2] ?? 0) + (memory[extraWorkAt >> 2] ?? 0);
+    });
 
     const machine = new Machine(
       emulator,
@@ -213,6 +218,8 @@ export class Machine {
     parts.machine = machine;
 
     if (restorable) {
+      // Setting up the emulator may have paged memory out: none of that belongs to the checkpoint
+      store.rollback();
       const state = new Uint8Array(saved.stateBytes);
       for (let at = 0; at < state.length; at += BLOCK_SIZE) {
         const block = new Uint8Array(BLOCK_SIZE);
@@ -257,7 +264,7 @@ export class Machine {
 
     this.inTurn = true;
     this.turns++;
-    this.cpu.set_main_loop_instructions(turnInstructions);
+    this.cpu.set_main_loop_work(turnInstructions);
     this.clock.beginTurn();
     const resume = this.resume;
     this.resume = null;
@@ -273,11 +280,8 @@ export class Machine {
       }
       this.events.turn();
     } catch (error) {
-      // The emulator cannot continue. The last checkpoint is intact
       this.inTurn = false;
-      this.state = "failed";
-      this.events.status("failed", error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error));
-      this.askForTime?.();
+      this.fail(error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error));
       return;
     }
     if (this.clock.sinceSync >= SYNC_INTERVAL_MS) this.askForTime?.();
@@ -292,6 +296,16 @@ export class Machine {
       this.cpu.ram_writes_synced();
       this.continue();
     }
+  }
+
+  /** The machine cannot go on. Its last checkpoint is intact, and nothing of now is saved. */
+  fail(detail: string): void {
+    if (this.state === "failed" || this.state === "stopped") return;
+    this.state = "failed";
+    clearTimeout(this.timer);
+    this.heldInput = [];
+    this.events.status("failed", detail);
+    this.askForTime?.();
   }
 
   private continue(): void {
@@ -325,12 +339,13 @@ export class Machine {
     return promise;
   }
 
-  /** Input of a browser. While the machine is being saved it waits. */
+  /** Input of a browser. While the machine is being saved it waits; some of it, the rest is lost. */
   input(message: ClientMessage): void {
-    if (this.state !== "running") {
-      this.heldInput.push(message);
+    if (this.state === "saving") {
+      if (this.heldInput.length < HELD_INPUT_MAX) this.heldInput.push(message);
       return;
     }
+    if (this.state !== "running") return;
     const bus = this.emulator.bus;
     switch (message.type) {
       case "key": {
@@ -350,9 +365,6 @@ export class Machine {
         break;
       case "mouseWheel":
         bus.send("mouse-wheel", [message.dy, 0]);
-        break;
-      case "paste":
-        void this.emulator.keyboard_send_text(message.text);
         break;
       case "serial":
         for (const byte of message.data) bus.send("serial0-input", byte);
@@ -375,13 +387,11 @@ export class Machine {
    */
   async checkpoint(poweredOff = false): Promise<void> {
     while (this.saving) await this.saving;
-    // A machine that failed can still be switched off: its disks are as the guest left them
-    if (this.state !== "running" && !(poweredOff && this.state === "failed")) return;
-    const before = this.state;
+    if (this.state !== "running") return;
     this.saving = this.save(poweredOff).finally(() => {
       this.saving = null;
-      this.state = before;
-      if (before !== "running") return;
+      if (this.state !== "saving") return;
+      this.state = "running";
       this.events.status("running", this.spec.name);
       this.network?.release();
       for (const message of this.heldInput.splice(0)) this.input(message);

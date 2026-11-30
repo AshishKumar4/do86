@@ -37,7 +37,8 @@ export class Clock {
   private real: number;
   private origin: number | null = null;
 
-  private lastCount = 0;
+  private readWork: () => number = () => 0;
+  private lastWork = 0;
   private executing = false;
   private instructionsThisTick = 0;
   /** The guest has nothing to do until its next turn. */
@@ -47,26 +48,26 @@ export class Clock {
   private readonly rates = new Float64Array(RATES_REMEMBERED).fill(this.msPerInstruction);
   private nextRate = 0;
 
-  /**
-   * `readCounter` is the number of instructions executed, modulo 2^32. The clock starts at
-   * `startMs`: a machine that continues from a checkpoint continues its time.
-   */
-  constructor(
-    private readonly readCounter: () => number,
-    startMs: number,
-  ) {
-    this.lastCount = readCounter();
+  /** The clock starts at `startMs`: a machine that continues from a checkpoint continues its time. */
+  constructor(startMs: number) {
     this.virtual = startMs;
     this.real = startMs;
+  }
+
+  /** `readWork` is the work that the cpu did: instructions, modulo 2^32 (see count_work in Stratum). */
+  attach(readWork: () => number): void {
+    this.readWork = readWork;
+    this.lastWork = readWork();
   }
 
   /** Milliseconds that the machine has run. Never goes back. */
   readonly now = (): number => {
     if (this.executing) {
-      const count = this.readCounter();
-      // The counter starts again when the guest resets the cpu
-      const executed = count >= this.lastCount ? count - this.lastCount : 0;
-      this.lastCount = count;
+      const work = this.readWork();
+      const difference = (work - this.lastWork) >>> 0;
+      // The counter wraps, which is a small step. A reset of the cpu starts it again, which is not
+      const executed = difference < 0x80000000 ? difference : 0;
+      this.lastWork = work;
       this.instructionsThisTick += executed;
       this.instructions += executed;
       this.advance(executed * this.msPerInstruction);
@@ -82,7 +83,7 @@ export class Clock {
   /** The guest starts to execute. */
   beginTurn(): void {
     this.wake();
-    this.lastCount = this.readCounter();
+    this.lastWork = this.readWork();
     this.executing = true;
   }
 

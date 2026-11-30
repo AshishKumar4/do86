@@ -1,112 +1,102 @@
-<p align="center">
-  <img src="logo.svg" alt="do86" width="420" />
-</p>
+# do86
 
-<p align="center">
-  <strong>x86 operating systems running inside Cloudflare Durable Objects</strong>
-</p>
+x86 PCs that run inside Cloudflare Durable Objects. No containers and no VMs behind them: the
+processor, the memory and the devices are emulated in WebAssembly, in the Durable Object itself.
 
-<p align="center">
-  <a href="https://do86.ashishkumarsingh.com"><img src="https://img.shields.io/badge/Live-do86.ashishkumarsingh.com-F38020?logo=cloudflare&logoColor=white" alt="Live Demo"></a>
-  <a href="https://workers.cloudflare.com"><img src="https://img.shields.io/badge/Built_with-Cloudflare_Workers-F38020?logo=cloudflare&logoColor=white" alt="Cloudflare Workers"></a>
-  <a href="https://github.com/AshishKumar4/stratum"><img src="https://img.shields.io/badge/Emulator-Stratum-4B32C3" alt="Stratum"></a>
-  <img src="https://img.shields.io/badge/Platform-Durable_Objects-7C3AED" alt="Durable Objects">
-  <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT License">
-</p>
+Each machine is one Durable Object. You open it in a browser, and it continues where it stopped
+when you come back.
 
----
+The emulator is [Stratum](https://github.com/AshishKumar4/stratum), my fork of
+[v86](https://github.com/copy/v86).
 
-Full x86 PCs emulated at the edge using [Stratum](https://github.com/AshishKumar4/stratum) (a v86 fork with AHCI, ACPI, and SMP extensions). The browser connects over WebSocket and receives compressed framebuffer updates — no plugins, no VNC client, just a `<canvas>`.
+## What a machine has
 
-**🚀 Try it live: [do86.ashishkumarsingh.com](https://do86.ashishkumarsingh.com)**
+- A 32-bit x86 processor with up to 8 cores, executed one at a time.
+- Up to 3.5 GB of memory. 64 MB of it are in the Durable Object at a time. The rest is paged from
+  and to its SQLite database in pieces of 64 KiB.
+- A floppy, a CD-ROM, an IDE disk and a SATA disk. An image is read from where it is as the guest
+  reads it: an R2 bucket, any HTTPS server with range requests, or the split images of the v86
+  image host. What the guest writes stays in the database. The image is never changed.
+- VGA and SVGA graphics, a PS/2 keyboard and mouse, a serial port.
+- A network card. DHCP, DNS and ping are answered by the machine's own network. HTTP goes out
+  through `fetch`, every other TCP connection through a socket of the Worker. There is no UDP
+  to the outside.
+- Checkpoints. Memory, devices and disks are saved together about once a minute, and when
+  nobody is connected. A machine that Cloudflare evicts continues from its last checkpoint.
 
-## How It Works
-
-```
-┌────────────┐              ┌────────────┐              ┌─────────────────────┐
-│            │  WebSocket   │            │     RPC      │                     │
-│  Browser   │◄────────────►│   Worker   │◄────────────►│   Durable Object    │
-│            │              │            │              │                     │
-│  canvas    │ frames+input │  routes    │   assets     │   Stratum (v86)     │
-│  keyboard  │              │  packs     │              │   demand-paged RAM  │
-│  mouse     │              │  assets    │              │   delta encoder     │
-│            │              │            │              │   SQLite storage    │
-└────────────┘              └────────────┘              └─────────────────────┘
-```
-
-1. **Browser** opens a WebSocket to the Worker, requesting an OS image
-2. **Worker** loads BIOS + disk image from Assets/CDN, packs them, and forwards to the Durable Object
-3. **Durable Object** boots Stratum — a full x86 CPU emulated in WebAssembly with demand-paged guest RAM
-4. **Frames** are captured from virtual VGA, delta-compressed (tile-based diffing), and streamed over WebSocket
-5. **Input** (keyboard scancodes, mouse deltas) flows back to the emulator
-
-## Available OS Images
-
-| Image | OS | Boot | Notes |
-|-------|----|------|-------|
-| `kolibri` | [KolibriOS](http://kolibrios.org) | Floppy | Default. Full GUI, boots in seconds |
-| `aqeous` | [AqeousOS](https://github.com/AshishKumar4/AqeousOS) | Multiboot | Custom x86 OS with AHCI, window system, EXT2 |
-| `tinycore` | TinyCore 15 | CD-ROM | Minimal Linux with X11 + FLWM |
-| `tinycore11` | TinyCore 11 | CD-ROM | Classic release |
-| `dsl` | Damn Small Linux | CD-ROM | Fluxbox desktop, browser, tools |
-| `helenos` | HelenOS | CD-ROM | Research microkernel OS |
-| `linux4` | Linux 4.x | CD-ROM | Minimal text-mode kernel |
-
-## Architecture
-
-### Demand-Paged Guest RAM
-
-Guest OSes see up to 3.5 GB of logical RAM, but the DO only commits ~60-80 MB of real memory (within the 128 MB DO limit):
+## How it works
 
 ```
-Guest Physical Address Space (up to 3.5 GB logical)
-┌──────────────────────┬──────────────────────┬─────────────────────┐
-│   Resident Zone      │   Hot Page Pool      │   Cold Pages        │
-│   0 – 32 MB          │   32 – 64 MB WASM    │   > 64 MB           │
-│   Always in WASM     │   8192 × 4KB frames  │   Stored in SQLite  │
-│   BIOS, kernel, low  │   Clock eviction     │   Paged in on fault │
-└──────────────────────┴──────────────────────┴─────────────────────┘
+browser ── WebSocket ──▶ Worker ──▶ Durable Object (one per machine)
+                                      │  decides when the machine runs, saves and reloads
+                                      ▼
+                                    engine (a facet, loaded through the Worker Loader)
+                                      emulator + SQLite: memory, disks, checkpoints
 ```
 
-- **WASM-side pool lookup**: TLB miss → `pool_lookup(gpa)` — pure WASM, zero FFI
-- **Cold miss**: `swap_page_in()` → SQLite read → frame allocation
-- **Batched SQLite I/O** for page fault storms
-- **CDN-cached disk images** via Cache API
+**The engine is loaded code.** A Worker cannot compile WebAssembly while it runs, and the JIT of
+the emulator produces WebAssembly. So the Durable Object loads the emulator as a
+[facet](https://developers.cloudflare.com/dynamic-workers/usage/durable-object-facets/) through
+the Worker Loader, together with the modules that the JIT generated in earlier runs. The JIT
+generates the same module for the same code again and finds it by its hash. Modules that it
+does not find are collected, and the engine is loaded again with them: the machine is saved,
+the facet is replaced, and the machine continues. Machines that boot the same images share
+their modules.
 
-### Render Pipeline
+**The engine has no clock.** In a facet the time stands still while code runs. The Durable
+Object that owns the machine waits while the engine computes, so it knows the time, and it tells
+the engine in a loop of calls. Between two of them the clock of the guest follows the number of
+instructions that it executed.
 
-- **Adaptive FPS**: 2–30 FPS based on screen activity
-- **Tile-based delta compression**: only changed tiles sent
-- **Multi-client**: multiple browsers share the same VM session
+**Storage is one table of 64 KiB blocks** with two rows per block. A write never touches the row
+of the last checkpoint, and a checkpoint is one small write that makes all blocks since the
+last one count. After a crash the machine has its memory, its devices and its disks from the
+same moment.
 
-### JIT Compilation
+**The screen** is compared with what the browsers have, in tiles, and only the tiles that
+changed are sent.
 
-Hot x86 basic blocks compiled to WASM at runtime via `WebAssembly.instantiate()`. Confirmed working in production Workers (200+ compiled blocks).
+## Systems
 
-## Quick Start
+The catalog is in [`src/shared/catalog.ts`](src/shared/catalog.ts): KolibriOS, Linux, FreeDOS,
+AqeousOS, ReactOS, Haiku, SerenityOS, Damn Small Linux, Tiny Core, SliTaz, OpenBSD, NetBSD,
+FreeBSD, 9front, MINIX, HelenOS, Redox, ToaruOS, Tilck, MikeOS and ELKS. You can also boot your
+own image from a URL.
+
+## Run your own
+
+You need a Cloudflare account with Workers Paid, R2 and the Worker Loader, and [Bun](https://bun.sh).
 
 ```sh
 bun install
-bun run dev
+bun scripts/images.ts        # puts the images of the catalog into the R2 bucket
+bun run deploy:staging       # builds and deploys the default environment of wrangler.jsonc
+bun scripts/e2e.ts <host>    # boots every system on the deployment and checks what it does
 ```
 
-### Deploy
+`wrangler.jsonc` names my domain and bucket. Change them to yours.
 
-```sh
-bun run build
-npx wrangler deploy
-```
+To change the emulator, clone Stratum next to this repository and run `bun scripts/vendor.ts`.
+It builds Stratum and copies the result to `vendor/stratum`.
 
-## Stratum (v86 Fork)
+## Layout
 
-This project uses [Stratum](https://github.com/AshishKumar4/stratum), a fork of v86 with AHCI, ACPI, SMP scaffolding, demand paging hooks, and `net_device: "none"` support.
+| Path | What |
+|---|---|
+| `src/worker` | The Worker: pages, the API of machines, the Durable Object that owns a machine, TCP connections |
+| `src/engine` | The engine of a machine: emulator, clock, storage, disks, screen, network |
+| `src/shared` | The catalog and the WebSocket protocol, used by the Worker, the engine and the browser |
+| `src/client` | The pages |
+| `scripts` | Build, image upload, end-to-end test |
+| `vendor/stratum` | The emulator, built from Stratum |
 
-Rebuild after stratum changes:
-```sh
-cd ../stratum && bun run build
-cp build/libv86.mjs ../do86/src/libv86.mjs
-```
+## Limits
 
-## License
-
-MIT
+- The guest is slower than in a browser: a Durable Object has one thread, and the JIT only runs
+  code that an earlier run has generated.
+- The clock of a guest runs a few percent slow.
+- TCP connections from outside (`nc host port`, then the name of a machine) need a Spectrum
+  application that points at the Worker. Without one, the code for it is there and nothing
+  reaches it.
+- Anyone who knows the address of a deployment can start machines, and a machine can open TCP
+  connections to the internet. Put access control in front of it before you share it.

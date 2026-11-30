@@ -27,8 +27,8 @@ export class Screen {
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
-    /** Called when a frame is on the screen. */
-    private readonly drawn: (sequence: number) => void,
+    /** Called when a frame or a text screen is on the screen. */
+    private readonly drawn: () => void,
   ) {
     const context = canvas.getContext("2d", { alpha: false });
     if (!context) throw new Error("This browser has no 2D canvas");
@@ -39,7 +39,8 @@ export class Screen {
   show(message: Frame | Text): void {
     this.pending = this.pending
       .then(() => (message.type === "frame" ? this.frame(message) : this.text(message)))
-      .catch((error: Error) => console.error("Drawing failed", error));
+      .catch((error: Error) => console.error("Drawing failed", error))
+      .then(this.drawn);
   }
 
   private resize(width: number, height: number): void {
@@ -65,7 +66,6 @@ export class Screen {
       }
       this.context.putImageData(image, rect.x, rect.y);
     }
-    this.drawn(frame.sequence);
   }
 
   private async text(text: Text): Promise<void> {

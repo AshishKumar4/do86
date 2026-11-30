@@ -31,3 +31,28 @@ export const SCANCODES: Readonly<Record<string, number>> = {
   ArrowDown: 0xe050, PageDown: 0xe051, Insert: 0xe052, Delete: 0xe053,
   MetaLeft: 0xe05b, MetaRight: 0xe05c, ContextMenu: 0xe05d,
 };
+
+interface TypedKey {
+  scancode: number;
+  shift: boolean;
+}
+
+/** Rows of a US keyboard: the scancode of the first key, what the keys type without and with shift. */
+const US_ROWS = [
+  { first: 0x02, plain: "1234567890-=", shifted: "!@#$%^&*()_+" },
+  { first: 0x10, plain: "qwertyuiop[]", shifted: "QWERTYUIOP{}" },
+  { first: 0x1e, plain: "asdfghjkl;'`", shifted: 'ASDFGHJKL:"~' },
+  { first: 0x2b, plain: "\\zxcvbnm,./", shifted: "|ZXCVBNM<>?" },
+];
+
+/** The key of a US keyboard that types a character. */
+export const US_KEYS: ReadonlyMap<string, TypedKey> = new Map<string, TypedKey>([
+  [" ", { scancode: 0x39, shift: false }],
+  ["\n", { scancode: 0x1c, shift: false }],
+  ["\t", { scancode: 0x0f, shift: false }],
+  ...US_ROWS.flatMap(({ first, plain, shifted }) =>
+    [plain, shifted].flatMap((characters, row) =>
+      [...characters].map((character, i): [string, TypedKey] => [character, { scancode: first + i, shift: row === 1 }]),
+    ),
+  ),
+]);

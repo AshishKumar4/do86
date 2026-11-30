@@ -9,6 +9,8 @@ import { FetchNetworkAdapter, type Bus, type TCPConnection } from "../../vendor/
 /** Data for the guest waits in the connection up to this size before the socket is read again. */
 const SEND_BUFFER_HIGH_WATER = 256 * 1024;
 const SEND_BUFFER_POLL_MS = 5;
+/** Data of the guest waits for a slow peer up to this size. */
+const QUEUED_BYTES_MAX = 4 * 1024 * 1024;
 
 export class Network {
   packetsOut = 0;
@@ -18,6 +20,8 @@ export class Network {
   private readonly adapter: FetchNetworkAdapter;
   /** Frames for the guest that arrived while it must not change (see hold). */
   private held: Uint8Array[] | null = null;
+  /** What closes each connection to the outside that is open. */
+  private readonly closers = new Set<() => void>();
 
   constructor(bus: Bus) {
     this.adapter = new FetchNetworkAdapter(bus, { dns_method: "doh" });
@@ -54,7 +58,7 @@ export class Network {
   }
 
   destroy(): void {
-    for (const connection of Object.values(this.adapter.tcp_conn)) connection.close();
+    for (const close of [...this.closers]) close();
     this.adapter.destroy();
   }
 
@@ -68,24 +72,42 @@ export class Network {
     );
     const writer = socket.writable.getWriter();
     const reader = socket.readable.getReader();
+    let open = true;
+    const close = () => {
+      if (!open) return;
+      open = false;
+      this.closers.delete(close);
+      connection.close();
+      void reader.cancel().catch(() => {});
+      void socket.close().catch(() => {});
+    };
 
-    // The data is a view of the transmit buffer of the network card
-    connection.on("data", (data) => void writer.write(data.slice()).catch(() => connection.close()));
+    this.closers.add(close);
+
+    // The guest is not slowed down by a peer that is: its packets are acknowledged before they
+    // get here. A connection whose peer falls this far behind is given up
+    let queuedBytes = 0;
+    connection.on("data", (data) => {
+      queuedBytes += data.length;
+      if (queuedBytes > QUEUED_BYTES_MAX) return close();
+      // The data is a view of the transmit buffer of the network card
+      writer.write(data.slice()).then(() => (queuedBytes -= data.length), close);
+    });
     connection.on("shutdown", () => void writer.close().catch(() => {}));
-    connection.on("close", () => void socket.close().catch(() => {}));
+    connection.on("close", close);
 
     try {
-      for (;;) {
+      while (open) {
         const { done, value } = await reader.read();
         if (done) break;
         connection.write(value);
-        while (connection.send_buffer.length > SEND_BUFFER_HIGH_WATER) {
+        while (open && connection.send_buffer.length > SEND_BUFFER_HIGH_WATER) {
           await scheduler.wait(SEND_BUFFER_POLL_MS);
         }
       }
     } catch {
       // The address refused or cannot be reached from a Worker: the guest sees the connection close
     }
-    connection.close();
+    close();
   }
 }

@@ -13,15 +13,26 @@ export type Decompress = (decompressedSize: number, compressed: Uint8Array) => A
 
 /** The largest piece of an image that is read in one request. */
 export const MAX_READ_BYTES = 4 * 1024 * 1024;
+/** The largest image that is loaded into memory as a whole: a kernel or its initial ramdisk. */
+const MAX_LOADED_BYTES = 64 * 1024 * 1024;
 
 export class Media {
   /** Set once the emulator is loaded; split images may be zstd-compressed. */
   decompress: Decompress | null = null;
   fetchedBytes = 0;
 
+  private readonly sizes = new Map<MediaSource, Promise<number>>();
+
   constructor(private readonly bucket: ImageBucket) {}
 
-  async size(source: MediaSource): Promise<number> {
+  /** The size of an image in bytes. Asked once. */
+  size(source: MediaSource): Promise<number> {
+    let size = this.sizes.get(source);
+    if (!size) this.sizes.set(source, (size = this.askSize(source)));
+    return size;
+  }
+
+  private async askSize(source: MediaSource): Promise<number> {
     switch (source.kind) {
       case "bucket":
         return this.bucket.size(source.key);
@@ -51,6 +62,7 @@ export class Media {
   /** A whole image, for a kernel or anything else that is loaded into memory at once. */
   async readAll(source: MediaSource): Promise<ArrayBuffer> {
     const size = await this.size(source);
+    if (size > MAX_LOADED_BYTES) throw new Error(`A kernel or ramdisk of ${size} bytes is too large`);
     const step = source.kind === "parts" ? source.partSize : MAX_READ_BYTES;
     const image = new Uint8Array(size);
     for (let offset = 0; offset < size; offset += step) {
@@ -60,9 +72,16 @@ export class Media {
     return image.buffer;
   }
 
-  /** `length` bytes at `offset`. Past the end of the image the result is shorter. */
+  /**
+   * `length` bytes at `offset`; fewer only where the image ends. A source that answers with
+   * anything else is an error: its bytes would be kept as the content of the image.
+   */
   async read(source: MediaSource, offset: number, length: number): Promise<Uint8Array> {
     const data = await this.fetch(source, offset, length);
+    const expected = Math.min(length, Math.max(0, (await this.size(source)) - offset));
+    if (data.length !== expected) {
+      throw new Error(`Read ${data.length} bytes of an image at ${offset} where ${expected} were expected`);
+    }
     this.fetchedBytes += data.length;
     return data;
   }
@@ -73,9 +92,10 @@ export class Media {
         return new Uint8Array(await this.bucket.read(source.key, offset, length));
       case "url": {
         const response = await fetch(source.url, { headers: { Range: `bytes=${offset}-${offset + length - 1}` } });
-        if (response.status !== 206) {
+        const range = response.headers.get("Content-Range") ?? "";
+        if (response.status !== 206 || !range.startsWith(`bytes ${offset}-`)) {
           await response.body?.cancel();
-          throw new Error(`${source.url}: status ${response.status} for a range request`);
+          throw new Error(`${source.url}: status ${response.status}, range "${range}" for bytes from ${offset}`);
         }
         return new Uint8Array(await response.arrayBuffer());
       }
@@ -89,10 +109,13 @@ export class Media {
           await response.body?.cancel();
           throw new Error(`${url}: status ${response.status}`);
         }
-        const part = new Uint8Array(await response.arrayBuffer());
-        if (!source.extension.endsWith(".zst")) return part;
-        if (!this.decompress) throw new Error("A compressed image was read before the emulator was loaded");
-        return new Uint8Array(this.decompress(source.partSize, part));
+        let part = new Uint8Array(await response.arrayBuffer());
+        if (source.extension.endsWith(".zst")) {
+          if (!this.decompress) throw new Error("A compressed image was read before the emulator was loaded");
+          part = new Uint8Array(this.decompress(source.partSize, part));
+        }
+        // The last part is as long as the others, whatever the size of the image
+        return part.subarray(0, Math.max(0, source.size - offset));
       }
       case "blank":
         return new Uint8Array(length);
