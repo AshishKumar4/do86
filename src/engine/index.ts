@@ -66,6 +66,15 @@ export class Engine extends DurableObject<Env> {
   private framesPerSecond = 0;
   private frameBytesPerSecond = 0;
 
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    // A failure that nothing catches would otherwise only show as a machine that does not answer
+    addEventListener("unhandledrejection", (event) => {
+      const reason: Error | string = event.reason;
+      this.setStatus("failed", reason instanceof Error ? `${reason.message}\n${reason.stack ?? ""}` : String(reason));
+    });
+  }
+
   /** Boot the machine or continue it from its checkpoint. Does nothing if it runs. */
   start(spec: MachineSpec, generation: number): Promise<void> {
     this.starting ??= Machine.start(this.ctx.storage, spec, this.env.IMAGES, generation, {

@@ -185,7 +185,6 @@ export class V86 {
   add_listener<E extends keyof BusEvents>(event: E, listener: (value: BusEvents[E]) => void): void;
   run(): Promise<void>;
   stop(): Promise<void>;
-  destroy(): Promise<void>;
   save_state(): Promise<ArrayBuffer>;
   restore_state(state: ArrayBuffer): Promise<void>;
   keyboard_send_text(text: string, delay?: number): Promise<void>;

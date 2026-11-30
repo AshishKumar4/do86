@@ -9,16 +9,22 @@
 // the clock moves with the guest: by the instructions that it executes, at the rate that the
 // times show, and by the time that it sleeps.
 
-/** Guests between 1 thousand and 2 billion instructions per second. */
-const MS_PER_INSTRUCTION_MIN = 5e-7;
+/** Guests between 1 thousand and 500 million instructions per second. */
+const MS_PER_INSTRUCTION_MIN = 2e-6;
 const MS_PER_INSTRUCTION_MAX = 1e-3;
+/**
+ * How many measurements of the rate the machine looks back at when it sizes a turn. It takes the
+ * slowest: a turn that is sized for a faster guest than there is keeps everything else waiting,
+ * and slow stretches (device access, memory that has to be paged in) come back.
+ */
+const RATES_REMEMBERED = 64;
 /** The machine wants to be told the time again after this long. */
 export const SYNC_INTERVAL_MS = 30;
 /** The clock is never behind the real time that it was last told, and never further ahead than this. */
 const MAX_AHEAD_MS = 3 * SYNC_INTERVAL_MS;
 
 export class Clock {
-  /** Milliseconds per instruction, as measured. Port and device access makes some much slower. */
+  /** Milliseconds per instruction, as measured last. */
   msPerInstruction = 1e-4;
   /** How often real time was told. */
   ticks = 0;
@@ -26,9 +32,9 @@ export class Clock {
   /** About how long ago real time was told, in milliseconds. */
   sinceSync = 0;
 
-  private virtual = 0;
-  /** Real time at the last tick, on the scale of `virtual`. */
-  private real = 0;
+  private virtual: number;
+  /** The real time that the clock was last told, on the scale of `virtual`. */
+  private real: number;
   private origin: number | null = null;
 
   private lastCount = 0;
@@ -38,13 +44,23 @@ export class Clock {
   private sleeping = false;
   private sleepingSince = 0;
   private sleptThisTick = false;
+  private readonly rates = new Float64Array(RATES_REMEMBERED).fill(this.msPerInstruction);
+  private nextRate = 0;
 
-  /** `readCounter` is the number of instructions executed, modulo 2^32. */
-  constructor(private readonly readCounter: () => number) {
+  /**
+   * `readCounter` is the number of instructions executed, modulo 2^32. The clock starts at
+   * `startMs`: a machine that continues from a checkpoint continues its time.
+   */
+  constructor(
+    private readonly readCounter: () => number,
+    startMs: number,
+  ) {
     this.lastCount = readCounter();
+    this.virtual = startMs;
+    this.real = startMs;
   }
 
-  /** Milliseconds since the machine started. Never goes back. */
+  /** Milliseconds that the machine has run. Never goes back. */
   readonly now = (): number => {
     if (this.executing) {
       const count = this.readCounter();
@@ -57,6 +73,11 @@ export class Clock {
     }
     return this.virtual;
   };
+
+  /** How many instructions take about this long, if the guest is as slow as it recently was. */
+  instructionsIn(ms: number): number {
+    return ms / this.rates.reduce((slowest, rate) => Math.max(slowest, rate));
+  }
 
   /** The guest starts to execute. */
   beginTurn(): void {
@@ -82,10 +103,12 @@ export class Clock {
     this.wake();
     this.sleeping = sleeping;
 
-    // The rate shows where the guest executed from one tick to the next
-    if (!this.sleptThisTick && this.instructionsThisTick > 0 && real > this.real) {
+    // The rate shows where the guest executed from one time to the next
+    if (this.ticks > 1 && !this.sleptThisTick && this.instructionsThisTick > 0 && real > this.real) {
       const measured = (real - this.real) / this.instructionsThisTick;
-      this.msPerInstruction += (Math.min(Math.max(measured, MS_PER_INSTRUCTION_MIN), MS_PER_INSTRUCTION_MAX) - this.msPerInstruction) / 2;
+      this.msPerInstruction = Math.min(Math.max(measured, MS_PER_INSTRUCTION_MIN), MS_PER_INSTRUCTION_MAX);
+      this.rates[this.nextRate] = this.msPerInstruction;
+      this.nextRate = (this.nextRate + 1) % RATES_REMEMBERED;
     }
     this.real = real;
     this.instructionsThisTick = 0;

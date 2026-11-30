@@ -21,7 +21,7 @@ const RAM_POOL_BYTES = 64 * 1024 * 1024;
 /** A turn runs the guest for about this long before other events get their chance. */
 const TURN_MS = 6;
 const TURN_INSTRUCTIONS_MIN = 2_000;
-const TURN_INSTRUCTIONS_MAX = 20_000_000;
+const TURN_INSTRUCTIONS_MAX = 1_000_000;
 /**
  * The sleep of a guest that has nothing to do. Devices wake it earlier. A timer shorter than a
  * millisecond would fire at once without the clock moving, and the guest would wait forever.
@@ -50,6 +50,8 @@ interface Checkpoint {
   /** The machine it was taken from; it cannot be restored into another. */
   spec: string;
   stateBytes: number;
+  /** The clock of the machine when it was saved. */
+  clockMs: number;
   /** The guest switched itself off: its disks are kept and it boots again. */
   poweredOff: boolean;
 }
@@ -186,11 +188,14 @@ export class Machine {
 
     const counterAt = cpu.instruction_counter.byteOffset;
     let counter = new Uint32Array(cpu.wasm_memory.buffer, counterAt, 1);
-    const clock = new Clock(() => {
-      // The memory moves when it grows
-      if (counter.length === 0) counter = new Uint32Array(cpu.wasm_memory.buffer, counterAt, 1);
-      return counter[0] ?? 0;
-    });
+    const clock = new Clock(
+      () => {
+        // The memory moves when it grows
+        if (counter.length === 0) counter = new Uint32Array(cpu.wasm_memory.buffer, counterAt, 1);
+        return counter[0] ?? 0;
+      },
+      restorable ? saved.clockMs : 0,
+    );
     parts.clock = clock;
 
     const machine = new Machine(
@@ -246,7 +251,7 @@ export class Machine {
     if (this.state !== "running" || !this.resume) return;
 
     const turnInstructions = Math.min(
-      Math.max(Math.round(TURN_MS / this.clock.msPerInstruction), TURN_INSTRUCTIONS_MIN),
+      Math.max(Math.round(this.clock.instructionsIn(TURN_MS)), TURN_INSTRUCTIONS_MIN),
       TURN_INSTRUCTIONS_MAX,
     );
 
@@ -416,7 +421,7 @@ export class Machine {
       await this.store.sync();
     }
 
-    const checkpoint: Checkpoint = { spec: JSON.stringify(this.spec), stateBytes, poweredOff };
+    const checkpoint: Checkpoint = { spec: JSON.stringify(this.spec), stateBytes, clockMs: this.clock.now(), poweredOff };
     this.store.commit(CHECKPOINT, checkpoint);
     await this.store.sync();
     this.cpu.ram_writes_synced();
@@ -429,13 +434,19 @@ export class Machine {
   /** Stop the machine for good. A checkpoint that is in progress completes first. */
   async stop(): Promise<void> {
     while (this.saving) await this.saving;
+    const resume = this.state === "failed" ? null : this.resume;
     this.state = "stopped";
     this.askForTime?.();
     clearTimeout(this.timer);
     this.timer = undefined;
     this.resume = null;
     this.network?.destroy();
-    await this.emulator.destroy();
+    if (resume) {
+      // The emulator stops when it is next asked to run
+      const stopped = this.emulator.stop();
+      resume();
+      await stopped;
+    }
   }
 
   stats(): Stats {

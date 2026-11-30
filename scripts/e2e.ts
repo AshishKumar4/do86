@@ -259,6 +259,7 @@ async function test(os: string): Promise<Result> {
   const checks: Record<string, string> = {};
   const check = (name: string, passed: boolean, detail: string) => {
     checks[name] = `${passed ? "ok" : "FAILED"} ${detail}`;
+    console.log(`  ${os}: ${name}: ${checks[name]}`);
     return passed;
   };
 
@@ -356,7 +357,7 @@ await Promise.all(
     for (let os = queue.shift(); os !== undefined; os = queue.shift()) {
       const result = await test(os);
       results.push(result);
-      console.log(`${result.ok ? "ok    " : "FAILED"} ${os}: ${Object.entries(result.checks).map(([name, value]) => `${name}: ${value}`).join(" | ")}`);
+      console.log(`${result.ok ? "ok    " : "FAILED"} ${os}`);
     }
   }),
 );
