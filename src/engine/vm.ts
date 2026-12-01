@@ -91,6 +91,8 @@ export class Machine {
   /** Until when, by the clock of the machine, the guest has nothing to do. */
   private idleUntil = 0;
   private turns = 0;
+  /** The machine stood still at the last call for a turn. */
+  private stood = false;
   /** The call for a turn that is in progress. */
   private turning: Promise<void> | null = null;
   /** Ends the sleep of an idle guest early. */
@@ -332,8 +334,15 @@ export class Machine {
   }
 
   private async takeTurn(realNow: number, elsewhereMs: number): Promise<void> {
-    // A machine that stands still keeps no time (see STALL_MS of the clock)
-    if (this.stands()) return scheduler.wait(STANDING_MS);
+    // A machine that stands still keeps no time: a guest takes a step of its clock for a hang
+    if (this.stands()) {
+      this.stood = true;
+      return scheduler.wait(STANDING_MS);
+    }
+    if (this.stood) {
+      this.stood = false;
+      this.clock.resume(realNow);
+    }
     this.clock.waited(elsewhereMs);
     this.clock.sync(realNow);
 

@@ -26,11 +26,11 @@ const TURN_WORK_MAX = 2_000_000;
 /** The clock is never behind the real time that it was last told, and never further ahead than this. */
 const MAX_AHEAD_MS = 90;
 /**
- * A machine that stood still for longer than this does not see the time that passed: it was
- * saved, loaded again, or not called. A guest takes such a step of its clock for a hang of its
- * own (a Linux kernel reported soft lockups of 23 s and gave up on its boot medium).
+ * A machine that was not called for longer than this does not see the time that passed. A guest
+ * takes such a step of its clock for a hang of its own (a Linux kernel reported soft lockups of
+ * 23 s and gave up on its boot medium). A turn that takes long is no stall: the guest executed.
  */
-const STALL_MS = 500;
+const STALL_MS = 5_000;
 
 /** The clock of the cpu for one run of it (see clock_begin in Stratum). */
 export interface CpuClock {
@@ -101,6 +101,12 @@ export class Clock {
   waited(ms: number): void {
     this.waitedMs += ms;
     this.virtual = Math.min(this.virtual + ms, Math.max(this.virtual, this.real + MAX_AHEAD_MS));
+  }
+
+  /** The machine stood still until the real time `realNow`: no time has passed for it. */
+  resume(realNow: number): void {
+    this.origin = realNow - this.real;
+    this.windowInterrupted = true;
   }
 
   /**

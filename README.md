@@ -91,12 +91,22 @@ graphical system counts as booted when its screen shows detail, not at the first
 | Tiny Core Linux 11 | Desktop in 172 s |
 | Damn Small Linux | X in 290 s |
 | Haiku | Desktop in 350 s |
-| FreeBSD | Starting its services after seven minutes |
+| FreeBSD | Login in 246 s in a later run, not within seven minutes in this one |
 | ToaruOS | Stuck at its boot menu in this run |
 | SliTaz, Slax, antiX, Lubuntu | Still booting after seven minutes |
 
-With a snapshot, a new machine does not boot: it continues where the published one was. Linux
-was at its prompt 6.7 s after its machine was created.
+With a snapshot, a new machine does not boot: it continues where the published one was. These
+are the times from the creation of a machine until it was there, in the same run:
+
+| System | From its snapshot |
+|---|---|
+| FreeDOS, MikeOS, ELKS | 1.4 to 2 s |
+| KolibriOS, Tilck, NetBSD | 3 to 4 s |
+| 9front, Linux 4, Linux 6.8 | 4 to 5 s |
+| Tiny Core Linux 11, OpenBSD, Damn Small Linux, FreeBSD, HelenOS | 7 to 8 s |
+| MINIX 3 | 10 s |
+| SerenityOS, ReactOS, Redox | 14 to 15 s |
+| Haiku | 56 s (505 MB to copy) |
 
 On Linux the test also checks the serial shell, DHCP, HTTP, a TCP connection to another port, a
 save and restore with the memory intact, and a reload of the engine with compiled code: a shell

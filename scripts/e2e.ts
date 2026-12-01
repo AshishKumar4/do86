@@ -70,7 +70,8 @@ const BOOTED: Record<
   kolibri: { graphicalWidth: 800 },
   linux: { serial: /~% $/, shell: true },
   freedos: { screen: /A:\\>|FreeDOS/ },
-  aqeous: { serial: /Launching the Shell[\s\S]*>\s*$/ },
+  // The prompt of its shell on the screen: a machine from a snapshot prints nothing else again
+  aqeous: { screen: />\s*$/ },
   reactos: { graphicalWidth: 640 },
   haiku: { graphicalWidth: 640, keys: [{ when: /Select an OS from the menu/, scancode: ENTER }] },
   serenity: { graphicalWidth: 640 },

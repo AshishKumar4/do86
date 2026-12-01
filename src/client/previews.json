@@ -19,11 +19,11 @@
   ]
  },
  "kolibri": {
-  "bootSeconds": 14,
+  "bootSeconds": 2,
   "picture": true
  },
  "linux": {
-  "bootSeconds": 4,
+  "bootSeconds": 5,
   "text": [
    "NET: Registered PF_PACKET protocol family",
    "9pnet: Installing 9P2000 support",
@@ -42,34 +42,34 @@
   ]
  },
  "linux4": {
-  "bootSeconds": 15,
+  "bootSeconds": 16,
   "text": [
-   "[    5.297369] scsi 1:0:0:0: CD-ROM            SONY     CD-ROM CDU-1000  1.1a PQ",
    ": 0 ANSI: 1 CCS",
-   "[    5.297773] sr 1:0:0:0: [sr0] scsi-1 drive",
-   "[    5.297793] cdrom: Uniform CD-ROM driver Revision: 3.20",
-   "[    5.298466] sr 1:0:0:0: Attached scsi generic sg0 type 5",
-   "[    5.299049] Freeing unused kernel memory: 1464K",
-   "[    5.299822] Write protecting the kernel text: 8320k",
-   "[    5.300295] Write protecting the kernel read-only data: 2344k",
-   "[    5.315130] 9pnet_virtio: no channels available for device host9p",
+   "[    2.442295] sr 1:0:0:0: [sr0] scsi-1 drive",
+   "[    2.442324] cdrom: Uniform CD-ROM driver Revision: 3.20",
+   "[    2.443284] sr 1:0:0:0: Attached scsi generic sg0 type 5",
+   "[    2.444069] Freeing unused kernel memory: 1464K",
+   "[    2.445059] Write protecting the kernel text: 8320k",
+   "[    2.445642] Write protecting the kernel read-only data: 2344k",
+   "[    2.462372] 9pnet_virtio: no channels available for device host9p",
    "mount: mounting host9p on /mnt failed: No such file or directory",
    "Files send via emulator appear in /mnt/",
-   "~% [    5.316310] 9pnet_virtio: no channels available for device host9p",
-   "[    5.848767] input: ImExPS/2 Generic Explorer Mouse as /devices/platform/i8042",
-   "/serio1/input/input2"
+   "~% [    2.462559] 9pnet_virtio: no channels available for device host9p",
+   "[    3.008895] input: ImExPS/2 Generic Explorer Mouse as /devices/platform/i8042",
+   "/serio1/input/input2",
+   "[    5.752278] hrtimer: interrupt took 106587204 ns"
   ]
  },
  "serenity": {
-  "bootSeconds": 161,
+  "bootSeconds": 12,
   "picture": true
  },
  "tinycore": {
-  "bootSeconds": 172,
+  "bootSeconds": 7,
   "picture": true
  },
  "netbsd": {
-  "bootSeconds": 133,
+  "bootSeconds": 186,
   "text": [
    "Checking quotas: done.",
    "/etc/rc: WARNING: No swap space configured!",
@@ -79,37 +79,37 @@
    "postfix: rebuilding /etc/mail/aliases (missing /etc/mail/aliases.db)",
    "newaliases: warning: valid_hostname: empty hostname",
    "newaliases: fatal: unable to use my own hostname",
-   "Dec  1 08:20:12  postfix/sendmail[370]: fatal: unable to use my own hostname",
+   "Dec  1 09:18:30  postfix/sendmail[370]: fatal: unable to use my own hostname",
    "Starting inetd.",
    "Starting cron.",
-   "Tue Dec  1 08:20:12 MSK 2026",
+   "Tue Dec  1 09:18:30 MSK 2026",
    "NetBSD/i386 (Amnesiac) (console)",
    "login:"
   ]
  },
  "reactos": {
-  "bootSeconds": 71,
+  "bootSeconds": 7,
   "picture": true
  },
  "haiku": {
-  "bootSeconds": 350,
+  "bootSeconds": 27,
   "picture": true
  },
  "slitaz": {
   "bootSeconds": null
  },
  "aqeous": {
-  "bootSeconds": 3,
+  "bootSeconds": null,
   "text": [
    ">"
   ]
  },
  "dsl": {
-  "bootSeconds": 290,
+  "bootSeconds": 6,
   "picture": true
  },
  "tilck": {
-  "bootSeconds": 14,
+  "bootSeconds": 13,
   "picture": true
  },
  "mikeos": {
@@ -124,10 +124,10 @@
   ]
  },
  "openbsd": {
-  "bootSeconds": 106,
+  "bootSeconds": 138,
   "text": [
-   "starting network",
    "fd0 at fdc0 drive 1: 1.44MB 80 cyl, 2 head, 18 sec",
+   "starting network",
    "starting early daemons: syslogd ntpd.",
    "starting RPC daemons:.",
    "savecore: no core dump",
@@ -137,17 +137,17 @@
    "preserving editor files.",
    "starting network daemons:.",
    "starting local daemons:.",
-   "Tue Dec  1 05:19:26 UTC 2026",
+   "Tue Dec  1 06:18:21 UTC 2026",
    "OpenBSD/i386 (nyu.nyu) (ttyC0)",
    "login:"
   ]
  },
  "helenos": {
-  "bootSeconds": 22,
+  "bootSeconds": 7,
   "picture": true
  },
  "elks": {
-  "bootSeconds": 2,
+  "bootSeconds": 1,
   "text": [
    "/dev/fd0: 80 cylinders, 2 heads, 18 sectors = 1440.0 kb",
    "/dev/fd1: 80 cylinders, 2 heads, 18 sectors = 1440.0 kb",
@@ -166,7 +166,7 @@
   ]
  },
  "minix": {
-  "bootSeconds": 38,
+  "bootSeconds": 7,
   "text": [
    "/dev/c0d2p2 is mounted on /usr",
    "size on /dev/imgrd set to 0kB",
@@ -185,10 +185,10 @@
   ]
  },
  "redox": {
-  "bootSeconds": 41,
+  "bootSeconds": 75,
   "text": [
    "l@orbital:78 DEBUG] found display 1920x1080",
-   "2026-12-01T05-22-00.226Z [orbital@orbital::config:99 DEBUG] reading config from path: '/ui/orbital.toml'",
+   "2026-12-01T06-18-42.085Z [orbital@orbital::config:99 DEBUG] reading config from path: '/ui/orbital.toml'",
    "########## Redox OS ##########",
    "# Login with the following:  #",
    "# `user`                     #",
@@ -198,12 +198,15 @@
   ]
  },
  "plan9": {
-  "bootSeconds": 68,
+  "bootSeconds": 2,
   "picture": true
  },
  "freebsd": {
-  "bootSeconds": null,
+  "bootSeconds": 246,
   "text": [
+   "Generating host.conf.",
+   "Creating and/or trimming log files.",
+   "Starting syslogd.",
    "Clearing /tmp (X related).",
    "Updating motd:.",
    "Mounting late filesystems:.",
@@ -212,11 +215,8 @@
    "Starting sendmail_msp_queue.",
    "Starting cron.",
    "Starting background file system checks in 60 seconds.",
-   "",
-   "Mon Nov 30 21:43:18 UTC 2026",
-   "",
+   "Tue Dec  1 06:22:55 UTC 2026",
    "FreeBSD/i386 (nyu) (ttyv0)",
-   "",
    "login:"
   ]
  },
