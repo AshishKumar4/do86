@@ -373,7 +373,7 @@ async function publishAndClone(
     await clone.connect();
     // A machine that copied a snapshot says so before it continues. One that booted instead
     // may also say "restoring" later, after its engine was loaded again
-    const copied = () => clone.statuses.findIndex((status) => status.includes("copying its snapshot"));
+    const copied = () => clone.statuses.findIndex((status) => status.includes("loading snapshot"));
     const restored = () => clone.statuses.findIndex((status) => status.includes("restoring"));
     const continued = await clone.until(() => {
       if (clone.state !== "running" || copied() < 0 || restored() < copied()) return false;
@@ -435,7 +435,7 @@ async function test(os: string): Promise<Result> {
       }
       // The serial port of a machine that continued from a snapshot says nothing until it is
       // asked: a new line makes its shell or its login print the prompt again
-      const continued = viewer.statuses.some((status) => status.includes("copying its snapshot"));
+      const continued = viewer.statuses.some((status) => status.includes("loading snapshot"));
       if (continued && expected.serial && viewer.state === "running" && Date.now() - askedAt > 5000) {
         askedAt = Date.now();
         viewer.send({ type: "serial", data: new TextEncoder().encode("\n") });

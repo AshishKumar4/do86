@@ -4,7 +4,10 @@
   "name": "do86-staging",
   "main": "src/worker/index.ts",
   "compatibility_date": "2026-11-01",
-  "routes": [{ "pattern": "do86-staging.ashishkumarsingh.com", "custom_domain": true }],
+  "routes": [
+    { "pattern": "staging.do86.dev", "custom_domain": true },
+    { "pattern": "do86-staging.ashishkumarsingh.com", "custom_domain": true }
+  ],
   "assets": { "directory": "dist/client", "binding": "ASSETS", "run_worker_first": ["/api/*", "/m/*"] },
   "durable_objects": { "bindings": [{ "name": "MACHINES", "class_name": "MachineDO" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MachineDO"] }],
@@ -17,7 +20,11 @@
   "env": {
     "production": {
       "name": "do86",
-      "routes": [{ "pattern": "do86.ashishkumarsingh.com", "custom_domain": true }],
+      // The second name is where production was before it moved
+      "routes": [
+        { "pattern": "do86.dev", "custom_domain": true },
+        { "pattern": "do86.ashishkumarsingh.com", "custom_domain": true }
+      ],
       "durable_objects": { "bindings": [{ "name": "MACHINES", "class_name": "MachineDO" }] },
       // v1 is the class of the first version of do86. v2 deletes it with everything it stored.
       "migrations": [

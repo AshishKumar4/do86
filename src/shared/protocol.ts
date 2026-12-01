@@ -18,8 +18,9 @@ const ZERO_STATS = {
   jitModulesLoaded: 0,
   jitHits: 0,
   jitMisses: 0,
-  ramPoolExtents: 0,
-  ramFreeExtents: 0,
+  /** Guest RAM in the pool of the engine, in units of 64 KiB. */
+  ramPoolBlocks: 0,
+  ramFreeBlocks: 0,
   ramLoads: 0,
   ramEvictions: 0,
   ramRestarts: 0,
@@ -31,13 +32,21 @@ const ZERO_STATS = {
   netConnections: 0,
   checkpoints: 0,
   lastCheckpointMs: 0,
-  lastCheckpointExtents: 0,
+  /** The guest RAM that the last checkpoint wrote, in units of 64 KiB. */
+  lastCheckpointBlocks: 0,
   // New fields go here, at the end: a page that is open across a deployment reads the
   // fields that it knows and ignores the rest
   /** The share of the time that the engine computes, 0 to 1. The rest it waits. */
   busyShare: 0,
   /** The size of the loaded JIT modules as WebAssembly. */
   jitModuleBytes: 0,
+  /** Instructions that were interpreted, and of those the ones whose compiled code was not loaded. */
+  interpretedInstructions: 0,
+  unavailableInstructions: 0,
+  /** Pages with compiled code that left the pool: their code is generated again. */
+  ramEvictedCodePages: 0,
+  /** The size of the memory of the emulator. */
+  wasmBytes: 0,
 };
 
 export type Stats = typeof ZERO_STATS;

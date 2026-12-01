@@ -11,6 +11,7 @@ import { Jit } from "./jit";
 import { Media, type ImageBucket } from "./media";
 import { Network } from "./network";
 import { exportSnapshot, importSnapshot, type SnapshotBucket, type SnapshotManifest } from "./snapshot";
+import { PAGE_SIZE, RAM_FORMAT, RamPages } from "./ram-pages";
 import { BLOCK_SIZE, BlockStore, Kind, SYNC_BYTES } from "./store";
 import seabios from "./seabios.bin";
 import vgabios from "./vgabios.bin";
@@ -29,6 +30,15 @@ export const STANDING_MS = 30;
 /** Input that arrives while the machine is saved is kept up to this many messages. */
 const HELD_INPUT_MAX = 256;
 /**
+ * A key stays down for this long before the guest sees its release, and the next key follows a
+ * release no sooner than the gap, by the clock of the guest. A page that types text and a test
+ * send a press and its release together. A guest that polls the keyboard and takes the last
+ * byte that waits there saw only the release: the boot menu of ToaruOS never took Enter.
+ */
+const KEY_HELD_MS = 30;
+const KEY_GAP_MS = 10;
+const KEYS_MAX = 2048;
+/**
  * The sleep of a guest that has nothing to do. Devices wake it earlier. A timer shorter than a
  * millisecond would fire at once without the clock moving, and the guest would wait forever.
  */
@@ -38,12 +48,19 @@ const IDLE_MS_MAX = 100;
 /** A checkpoint is written in steps of this many blocks, each made durable before the next. */
 const SAVE_STEP_BLOCKS = SYNC_BYTES / BLOCK_SIZE;
 /**
+ * Pages of guest RAM go to their rows in the store in steps of this many. Every page of a step
+ * may be in another row, and a row may be 64 KiB long.
+ */
+const SAVE_STEP_PAGES = 64;
+/**
  * A save writes memory while the machine runs until this little of it is left unsaved, and
  * gives up on a guest that changes memory as fast as it is written after this many times the
  * amount that was unsaved at the start.
  */
-const SAVE_STILL_EXTENTS = 32;
+const SAVE_STILL_PAGES = 512;
 const SAVE_AHEAD_PASSES = 2;
+/** The statistics count guest RAM in units of 64 KiB, as browsers that are open know them. */
+const PAGES_PER_BLOCK = BLOCK_SIZE / PAGE_SIZE;
 
 const BOOT_ORDER = { cdrom: 0x123, disk: 0x312, floppy: 0x321 } as const;
 
@@ -63,6 +80,8 @@ interface Checkpoint {
   clockMs: number;
   /** The guest switched itself off: its disks are kept and it boots again. */
   poweredOff: boolean;
+  /** How its guest RAM lies in the store (RAM_FORMAT). */
+  format?: number;
   /**
    * The revision of the snapshot that this checkpoint was copied from. The machine has not
    * continued from it yet: its own first save replaces the record.
@@ -104,14 +123,18 @@ export class Machine {
   private poweringOff = false;
   private serialOut: number[] = [];
   private heldInput: ClientMessage[] = [];
+  /** Keys that the guest has not seen yet, and when it sees the next (see KEY_HELD_MS). */
+  private keys: Array<Extract<ClientMessage, { type: "key" }>> = [];
+  private keyDueAt = 0;
   private checkpoints = 0;
   private lastCheckpointMs = 0;
-  private lastCheckpointExtents = 0;
+  private lastCheckpointPages = 0;
 
   private constructor(
     private readonly emulator: V86,
     private readonly cpu: CPU,
     private readonly store: BlockStore,
+    private readonly ram: RamPages,
     private readonly spec: MachineSpec,
     private readonly disks: Disk[],
     private readonly media: Media,
@@ -154,13 +177,16 @@ export class Machine {
       }
     }
     /** The checkpoint that the machine continues from. */
-    const checkpoint = saved !== undefined && saved.spec === specText && !saved.poweredOff && !fresh ? saved : null;
+    const continues = saved !== undefined && saved.spec === specText && saved.format === RAM_FORMAT && !saved.poweredOff;
+    const checkpoint = saved !== undefined && continues && !fresh ? saved : null;
     if (saved && !checkpoint) {
-      // A machine that was switched off or changed keeps its disks and nothing else
+      // A machine that was switched off or changed, or that an older engine saved, keeps its
+      // disks and nothing else
       store.discard(CHECKPOINT, [Kind.ram, Kind.video, Kind.state]);
     }
     events.status(checkpoint ? "restoring" : "starting", spec.name);
 
+    const ram = new RamPages(store);
     const parts: { display?: Display; network?: Network; machine?: Machine } = {};
     const sizes = store.record<Partial<Record<Drive, number>>>("media-sizes") ?? {};
     const disks: Partial<Record<Drive, Disk>> = {};
@@ -207,8 +233,13 @@ export class Machine {
       microtick: clock.now,
       yield: (idleMs, resume) => parts.machine?.yielded(idleMs, resume),
       ram_store: {
-        load: (extent, into) => store.read(Kind.ram, extent, into),
-        store: (extent, bytes) => store.write(Kind.ram, extent, bytes),
+        load: (page, into) => ram.load(page, into),
+        store: (page, bytes) => {
+          ram.store(page, bytes);
+          // The emulator gives a few pages and then waits to be told that they are durable. As
+          // long as the storage takes writes, it need not wait
+          if (!ram.overfull && store.unsyncedBytes < SYNC_BYTES) emulator.v86.cpu.ram_writes_synced();
+        },
       },
       jit_modules: jit,
       network_adapter: (bus) => (parts.network = new Network(bus)),
@@ -228,6 +259,7 @@ export class Machine {
       emulator,
       cpu,
       store,
+      ram,
       spec,
       Object.values(disks),
       media,
@@ -241,6 +273,7 @@ export class Machine {
     if (checkpoint) {
       // Setting up the emulator may have paged memory out: none of that belongs to the checkpoint
       store.rollback();
+      ram.forget();
       const state = new Uint8Array(checkpoint.stateBytes);
       for (let at = 0; at < state.length; at += BLOCK_SIZE) {
         const block = new Uint8Array(BLOCK_SIZE);
@@ -254,11 +287,12 @@ export class Machine {
         // The snapshot is not one that this emulator continues from. Nothing of it stays, and
         // the machine boots when it is started again
         store.discard(CHECKPOINT, [Kind.ram, Kind.video, Kind.state, ...DRIVES.map((_, index) => Kind.disk + index)]);
+        ram.forget();
         storage.kv.put(REJECTED_SNAPSHOT, checkpoint.snapshot);
         await store.sync();
         throw new Error(`The snapshot of ${spec.name} could not be used. Reboot the machine to boot it without.`, { cause: error });
       }
-      cpu.ram_restore_from_store(store.ids(Kind.ram));
+      cpu.ram_restore_from_store(ram.storedPages());
       cpu.video_memory_restore((chunk, into) => store.read(Kind.video, chunk, into));
     }
 
@@ -289,16 +323,17 @@ export class Machine {
   ): Promise<Checkpoint | undefined> {
     const specText = JSON.stringify(spec);
     const manifest = await bucket.snapshotManifest(name);
-    if (manifest?.spec !== specText || manifest.revision === rejected) return undefined;
-    events.status("starting", `${spec.name}: copying its snapshot`);
+    if (manifest?.spec !== specText || manifest.format !== RAM_FORMAT || manifest.revision === rejected) return undefined;
+    events.status("starting", `${spec.name}: loading snapshot`);
     await importSnapshot(store, bucket, name, manifest, (fraction) =>
-      events.status("starting", `${spec.name}: copying its snapshot, ${Math.round(fraction * 100)}%`),
+      events.status("starting", `${spec.name}: loading snapshot, ${Math.round(fraction * 100)}%`),
     );
     const checkpoint: Checkpoint = {
       spec: specText,
       stateBytes: manifest.stateBytes,
       clockMs: manifest.clockMs,
       poweredOff: false,
+      format: manifest.format,
       snapshot: manifest.revision,
     };
     store.commit(CHECKPOINT, checkpoint);
@@ -344,26 +379,55 @@ export class Machine {
     }
     this.clock.sync(realNow);
 
-    const idleMs = this.idleUntil - this.clock.now();
+    this.pressKey();
+    const keyMs = this.keys.length > 0 ? this.keyDueAt - this.clock.now() : Infinity;
+    const idleMs = Math.min(this.idleUntil - this.clock.now(), keyMs);
     if (idleMs > 0) {
       const before = performance.now();
       await this.sleep(Math.min(Math.max(Math.ceil(idleMs), IDLE_MS_MIN), IDLE_MS_MAX));
       if (this.stands()) return;
       this.clock.waited(performance.now() - before);
+      this.pressKey();
     }
 
     if (this.resume) this.execute(this.resume);
-    if (this.store.unsyncedBytes >= SYNC_BYTES) {
+    if (this.store.unsyncedBytes >= SYNC_BYTES || this.ram.overfull) {
       // Evicted memory and disk writes: the guest waits until the storage has taken them. The
       // turn itself counts for the speed of the guest: a guest that pages is that slow, and a
       // clock that left these turns out took the speed of the others for all (500 million
       // instructions per second measured, 29 million executed)
       const before = performance.now();
-      await this.store.sync();
+      await this.ram.drain();
+      if (this.store.unsyncedBytes >= SYNC_BYTES) await this.store.sync();
       // Not if a save began meanwhile: a machine that stands still keeps no time
       if (!this.stands()) this.clock.waited(performance.now() - before);
     }
     this.cpu.ram_writes_synced();
+  }
+
+  /** Give the guest the next key that waits, if it is due. */
+  private pressKey(): void {
+    const now = this.clock.now();
+    if (now < this.keyDueAt) return;
+    const key = this.keys.shift();
+    if (!key) return;
+    this.sendKey(key);
+    this.keyDueAt = now + (key.down ? KEY_HELD_MS : KEY_GAP_MS);
+  }
+
+  /**
+   * Give the guest every key that waits, at once. Before the machine is saved for the last
+   * time in this engine: the keys go into the keyboard of the guest, which is saved, and a key
+   * that is down gets its release.
+   */
+  pressKeysNow(): void {
+    for (const key of this.keys.splice(0)) this.sendKey(key);
+  }
+
+  private sendKey(key: Extract<ClientMessage, { type: "key" }>): void {
+    const bus = this.emulator.bus;
+    if (key.scancode > 0xff) bus.send("keyboard-code", key.scancode >> 8);
+    bus.send("keyboard-code", (key.scancode & 0x7f) | (key.down ? 0 : 0x80));
   }
 
   private sleep(ms: number): Promise<void> {
@@ -408,8 +472,14 @@ export class Machine {
     if (this.state === "failed" || this.state === "stopped") return;
     this.state = "failed";
     this.heldInput = [];
+    this.keys = [];
     this.events.status("failed", detail);
     this.wake?.();
+  }
+
+  /** Keys that a browser sent wait for the guest (see KEY_HELD_MS). */
+  get typing(): boolean {
+    return this.keys.length > 0;
   }
 
   /** The clock of the machine: milliseconds since it started, at the pace of real time. */
@@ -426,12 +496,11 @@ export class Machine {
     if (this.state !== "running") return;
     const bus = this.emulator.bus;
     switch (message.type) {
-      case "key": {
-        const release = message.down ? 0 : 0x80;
-        if (message.scancode > 0xff) bus.send("keyboard-code", message.scancode >> 8);
-        bus.send("keyboard-code", (message.scancode & 0x7f) | release);
+      case "key":
+        if (this.keys.length < KEYS_MAX) this.keys.push(message);
+        // A guest that sleeps gets the key when it is due
+        this.wake?.();
         break;
-      }
       case "mouseMove":
         bus.send("mouse-delta", [message.dx, -message.dy]);
         break;
@@ -481,7 +550,7 @@ export class Machine {
       const checkpoint = this.store.record<Checkpoint>(CHECKPOINT);
       if (!checkpoint) return;
       const { spec, stateBytes, clockMs } = checkpoint;
-      manifest = { spec, stateBytes, clockMs, ...(await exportSnapshot(this.store, bucket, name)) };
+      manifest = { spec, stateBytes, clockMs, format: RAM_FORMAT, ...(await exportSnapshot(this.store, bucket, name)) };
       await bucket.putSnapshotManifest(name, manifest);
     });
     return manifest;
@@ -517,10 +586,10 @@ export class Machine {
   private async save(poweredOff: boolean): Promise<boolean> {
     /** The machine is as a checkpoint has to find it: in `state`, and the guest goes on. */
     const sound = (state: MachineState) => this.state === state && (poweredOff || !this.poweringOff);
-    let extents = 0;
-    const putRam = (extent: number, bytes: Uint8Array) => {
-      this.store.write(Kind.ram, extent, bytes);
-      extents++;
+    let pages = 0;
+    const putRam = (page: number, bytes: Uint8Array) => {
+      this.ram.store(page, bytes);
+      pages++;
     };
     const putVideo = (chunk: number, bytes: Uint8Array) => this.store.write(Kind.video, chunk, bytes);
 
@@ -529,10 +598,10 @@ export class Machine {
       // Nothing of it counts before the checkpoint is committed, and what the machine changes
       // again meanwhile is written once more below, when it stands still. That is little, so
       // the machine stands still for a moment where it would for seconds.
-      let steps = Math.ceil((this.cpu.ram_get_stats().dirty_extents * SAVE_AHEAD_PASSES) / SAVE_STEP_BLOCKS);
-      while (sound("running") && steps-- > 0 && this.cpu.ram_get_stats().dirty_extents > SAVE_STILL_EXTENTS) {
-        this.cpu.ram_save_changed(putRam, SAVE_STEP_BLOCKS);
-        await this.store.sync();
+      let steps = Math.ceil((this.cpu.ram_get_stats().dirty_pages * SAVE_AHEAD_PASSES) / SAVE_STEP_PAGES);
+      while (sound("running") && steps-- > 0 && this.cpu.ram_get_stats().dirty_pages > SAVE_STILL_PAGES) {
+        this.cpu.ram_save_changed(putRam, SAVE_STEP_PAGES);
+        await this.ram.drain();
       }
       // Video memory likewise, once over: a guest that draws all the time changes it again anyway
       for (let chunks = 0; sound("running") && chunks < this.spec.videoMemoryMb * 16; chunks += SAVE_STEP_BLOCKS) {
@@ -556,8 +625,9 @@ export class Machine {
     let stateBytes = 0;
     let clockMs = this.clock.now();
     if (!poweredOff) {
-      while (!this.cpu.ram_save_changed(putRam, SAVE_STEP_BLOCKS)) await this.store.sync();
+      while (!this.cpu.ram_save_changed(putRam, SAVE_STEP_PAGES)) await this.ram.drain();
       this.cpu.ram_save_low(putRam);
+      await this.ram.flush();
       await this.store.sync();
 
       while (!this.cpu.video_memory_save_changed(putVideo, SAVE_STEP_BLOCKS)) await this.store.sync();
@@ -574,14 +644,16 @@ export class Machine {
     }
 
     if (!sound("saving")) return false;
-    const checkpoint: Checkpoint = { spec: JSON.stringify(this.spec), stateBytes, clockMs, poweredOff };
+    // A page that left the pool since then is in no row yet
+    await this.ram.flush();
+    const checkpoint: Checkpoint = { spec: JSON.stringify(this.spec), stateBytes, clockMs, poweredOff, format: RAM_FORMAT };
     this.store.commit(CHECKPOINT, checkpoint);
     await this.store.sync();
     this.cpu.ram_writes_synced();
 
     this.checkpoints++;
     this.lastCheckpointMs = performance.now() - stoodStillAt;
-    this.lastCheckpointExtents = extents;
+    this.lastCheckpointPages = pages;
     return true;
   }
 
@@ -615,11 +687,15 @@ export class Machine {
       jitHits: this.jit.hits,
       jitMisses: this.jit.misses,
       jitModuleBytes: this.jit.moduleBytes,
-      ramPoolExtents: ram.pool_extents,
-      ramFreeExtents: ram.free_extents,
+      ramPoolBlocks: ram.pool_pages / PAGES_PER_BLOCK,
+      ramFreeBlocks: ram.free_pages / PAGES_PER_BLOCK,
       ramLoads: ram.loads,
       ramEvictions: ram.evictions,
       ramRestarts: ram.restarts,
+      ramEvictedCodePages: ram.evicted_code_pages,
+      interpretedInstructions: this.cpu.get_interpreted_work(),
+      unavailableInstructions: this.cpu.get_unavailable_work(),
+      wasmBytes: this.cpu.wasm_memory.buffer.byteLength,
       diskReadBytes: this.disks.reduce((sum, disk) => sum + disk.readBytes, 0),
       diskWrittenBytes: this.disks.reduce((sum, disk) => sum + disk.writtenBytes, 0),
       diskFetchedBytes: this.media.fetchedBytes,
@@ -628,7 +704,7 @@ export class Machine {
       netConnections: this.network?.connections ?? 0,
       checkpoints: this.checkpoints,
       lastCheckpointMs: this.lastCheckpointMs,
-      lastCheckpointExtents: this.lastCheckpointExtents,
+      lastCheckpointBlocks: this.lastCheckpointPages / PAGES_PER_BLOCK,
     });
   }
 }

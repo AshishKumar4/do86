@@ -1,5 +1,6 @@
 // Everything a machine keeps between runs: guest RAM, video memory, device state and disks, as
-// blocks of 64 KiB in the SQLite database of the Durable Object.
+// blocks of 64 KiB in the SQLite database of the Durable Object. (A block of guest RAM is the
+// pages of 64 KiB that have content, see ram-pages.ts.)
 //
 // A checkpoint is a set of blocks that belong together. Blocks are written at any time, but
 // they only count once their epoch is committed, which is one small write. Each block has two
@@ -115,8 +116,8 @@ export class BlockStore {
   }
 
   /**
-   * Blocks are BLOCK_SIZE long, except that the last block of something may be shorter and a
-   * block of zeros may come without bytes.
+   * Blocks are BLOCK_SIZE long, except that the last block of something may be shorter, a
+   * block of zeros may come without bytes, and a block of guest RAM has its own form.
    */
   write(kind: number, id: number, bytes: Uint8Array): void {
     const block = kind * IDS_PER_KIND + id;
@@ -181,7 +182,7 @@ export class BlockStore {
   }
 }
 
-function isZero(bytes: Uint8Array): boolean {
+export function isZero(bytes: Uint8Array): boolean {
   if (bytes.byteOffset % 8 === 0 && bytes.length % 8 === 0) {
     const words = new BigUint64Array(bytes.buffer, bytes.byteOffset, bytes.length / 8);
     for (let i = 0; i < words.length; i++) {

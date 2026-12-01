@@ -39,21 +39,21 @@ function hardware(entry: CatalogEntry): string {
   return [memory, boot, entry.cpus > 1 ? `${entry.cpus} processors` : ""].filter(Boolean).join(" · ");
 }
 
-/** The screen of a system as the last test saw it. */
+/** A screenshot of the system. */
 function screenOf(key: string, name: string): HTMLElement {
   const preview = PREVIEWS[key];
   if (preview?.picture) {
-    return element("img", { src: `/shots/${key}.png`, alt: `The screen of ${name}`, loading: "lazy" });
+    return element("img", { src: `/shots/${key}.png`, alt: `${name} screenshot`, loading: "lazy" });
   }
   if (preview?.text) return element("pre", { textContent: preview.text.join("\n") });
-  return element("div", { className: "no-screen", textContent: "No screen yet" });
+  return element("div", { className: "no-screen", textContent: "No screenshot" });
 }
 
 function systemCard(key: string, entry: CatalogEntry): HTMLElement {
   const preview = PREVIEWS[key];
   const ready = element("span", {
     className: preview?.bootSeconds == null ? "badge warn" : "badge",
-    textContent: preview?.bootSeconds == null ? "Does not boot yet" : `Boots in ${duration(preview.bootSeconds)}`,
+    textContent: preview?.bootSeconds == null ? "Not booting yet" : `Boots in ${duration(preview.bootSeconds)}`,
   });
   void snapshots.then((names) => {
     if (!names.has(key)) return;
@@ -132,7 +132,7 @@ function renderHero(): void {
   required("#hero-actions", HTMLElement).append(primary, browse);
   required("#hero-monitor", HTMLElement).append(
     element("div", { className: "screen" }, screenOf(DEFAULT_MACHINE, entry.name)),
-    element("figcaption", { textContent: `${entry.name}, as the last test run saw it` }),
+    element("figcaption", { textContent: entry.name }),
   );
 }
 
@@ -178,12 +178,12 @@ function customSpec(form: FormData): MachineSpec | string {
 
   if (!url.startsWith("https://")) return "The image URL has to start with https://";
   if (!within(memoryMb, SPEC_LIMITS.memoryMb)) {
-    return `Memory has to be between ${SPEC_LIMITS.memoryMb.min} and ${SPEC_LIMITS.memoryMb.max} MB`;
+    return `Memory: ${SPEC_LIMITS.memoryMb.min} to ${SPEC_LIMITS.memoryMb.max} MB`;
   }
   if (!within(cpus, SPEC_LIMITS.cpus)) {
-    return `Processors have to be between ${SPEC_LIMITS.cpus.min} and ${SPEC_LIMITS.cpus.max}`;
+    return `Processors: ${SPEC_LIMITS.cpus.min} to ${SPEC_LIMITS.cpus.max}`;
   }
-  if (drive !== "cdrom" && drive !== "disk" && drive !== "floppy") return "Choose how to attach the image";
+  if (drive !== "cdrom" && drive !== "disk" && drive !== "floppy") return "Choose a drive type";
 
   const name = new URL(url).pathname.split("/").pop() || "Custom machine";
   return {

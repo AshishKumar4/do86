@@ -15,6 +15,7 @@ const manifestSchema: z.ZodType<SnapshotManifest> = z.object({
   revision: z.string().regex(REVISION),
   spec: z.string(),
   stateBytes: z.int().positive(),
+  format: z.int().positive(),
   clockMs: z.number().nonnegative(),
   parts: z.int().positive(),
   blocks: z.int().positive(),

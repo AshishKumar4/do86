@@ -12,12 +12,12 @@ import {
   type ServerMessage,
   type Stats,
 } from "../shared/protocol";
-import type { JitUnit } from "./jit";
+import type { JitReport, JitUnit } from "./jit";
 import type { ImageBucket } from "./media";
 import type { SnapshotBucket, SnapshotManifest } from "./snapshot";
 import { Machine, STANDING_MS } from "./vm";
 
-export type { JitUnit };
+export type { JitReport, JitUnit };
 
 export type { SnapshotManifest };
 
@@ -143,14 +143,15 @@ export class Engine extends DurableObject<Env> {
       state: this.state,
       detail: this.detail,
       clients: this.viewers.size + this.tcpConnections,
-      inputIdleMs: this.machine ? this.machine.now() - this.lastInputAt : 0,
+      // Keys that still wait for the guest are input that goes on
+      inputIdleMs: this.machine && !this.machine.typing ? this.machine.now() - this.lastInputAt : 0,
       stats: this.stats(),
     };
   }
 
   /** The modules that the JIT generated and could not run, and the hashes of those it ran. */
-  takeJit(): { units: JitUnit[]; used: string[] } {
-    return this.machine?.jit.take() ?? { units: [], used: [] };
+  takeJit(): JitReport {
+    return this.machine?.jit.take() ?? { units: [], used: [], interpreted: [] };
   }
 
   /** A browser attaches. */
@@ -334,6 +335,7 @@ export class Engine extends DurableObject<Env> {
   private async halt(poweredOff: boolean): Promise<boolean> {
     const machine = this.machine;
     if (!machine) return false;
+    machine.pressKeysNow();
     await machine.checkpoint(poweredOff);
     await machine.stop();
     this.machine = null;
@@ -345,7 +347,7 @@ export class Engine extends DurableObject<Env> {
     return this.exclusive(async () => {
       // A reboot that waited in the queue has replaced the guest that switched itself off
       if (this.machine === machine && (await this.halt(true))) {
-        this.setStatus("stopped", "The system switched itself off. Its disks are saved.");
+        this.setStatus("stopped", "The system powered off. Disks are saved.");
       }
     });
   }

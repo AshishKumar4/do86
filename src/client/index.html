@@ -24,14 +24,13 @@
         <div class="hero-text">
           <h1>A whole PC in a <span>Durable Object</span></h1>
           <p>
-            Pick a system. It boots on Cloudflare, shows its screen in this tab, and is still there when you come
-            back. No containers and no VMs behind it: the processor is emulated in WebAssembly.
+            Pick a system. It boots on Cloudflare and runs in this tab. Close the tab and it keeps its state. No containers, no VMs: the CPU is emulated in WebAssembly.
           </p>
           <div class="hero-actions" id="hero-actions"></div>
           <ul class="facts">
             <li><b id="fact-systems"></b> systems</li>
             <li><b>3.5 GB</b> of guest memory</li>
-            <li><b>1 s</b> to continue a saved machine</li>
+            <li><b>1 s</b> to resume a saved machine</li>
           </ul>
         </div>
         <figure class="monitor" id="hero-monitor"></figure>
@@ -56,8 +55,7 @@
         <h2>Your own image</h2>
         <form class="own" id="custom">
           <p>
-            Boot a floppy, CD or disk image from any HTTPS server that answers range requests. The image is read as
-            the machine reads it and is never changed.
+            Boot a floppy, CD or disk image from any HTTPS URL that supports range requests. The image is read on demand and never modified.
           </p>
           <label class="wide">
             Image URL
@@ -93,22 +91,19 @@
           <article>
             <h3>One object, one machine</h3>
             <p>
-              Each machine is a Durable Object. The emulator runs inside it as loaded code, with 64 MB of the guest's
-              memory at hand and the rest paged from the object's SQLite database.
+              Each machine is a Durable Object with the emulator inside. 64 MB of guest memory stays in RAM; the rest is paged from the object's SQLite database.
             </p>
           </article>
           <article>
-            <h3>Nothing is lost</h3>
+            <h3>Saved automatically</h3>
             <p>
-              Memory, devices and disks are saved together about once a minute and when you leave. Close the tab, come
-              back tomorrow, and the cursor is where you left it.
+              Memory, devices and disks are saved every few seconds. Close the tab, come back later, and the machine resumes where it stopped.
             </p>
           </article>
           <article>
-            <h3>Compiled as it goes</h3>
+            <h3>JIT that survives restarts</h3>
             <p>
-              Hot code of the guest becomes WebAssembly. A Worker cannot compile at run time, so the machine reloads
-              its emulator with the code that earlier runs produced. Machines of one kind share it.
+              Hot guest code is compiled to WebAssembly. Workers cannot compile at run time, so compiled code is stored and loaded with the emulator. Machines of the same kind share it.
             </p>
           </article>
         </div>

@@ -92,7 +92,7 @@ function goAway(): void {
   quietTimer = setTimeout(() => {
     quiet = false;
     if (socket?.readyState === WebSocket.OPEN) setStatus(state, lastDetail);
-    else showOverlay("Reconnecting", "The connection to the machine was lost.", null);
+    else showOverlay("Reconnecting", "Connection lost.", null);
   }, QUIET_MS);
 }
 
@@ -123,7 +123,7 @@ function setStatus(next: MachineState, detail: string): void {
       if (!quiet) showOverlay("Starting", detail, null);
       break;
     case "restoring":
-      if (!quiet) showOverlay("Continuing where it stopped", detail, null);
+      if (!quiet) showOverlay("Resuming", detail, null);
       break;
     case "saving":
       // The screen stays visible: a save takes a moment
@@ -152,19 +152,19 @@ function showStats(stats: Stats): void {
       "CPU",
       [
         ["Speed", `${number.format(stats.instructionsPerSecond / 1e6)} MIPS`],
-        ["Computing", `${Math.round(stats.busyShare * 100)} %`],
+        ["CPU busy", `${Math.round(stats.busyShare * 100)} %`],
         ["Uptime", `${Math.round(stats.uptimeSeconds)} s`],
         ["Engine generation", String(stats.generation)],
-        ["Compiled modules", `${stats.jitModulesLoaded} (${(stats.jitModuleBytes / 1048576).toFixed(1)} MB)`],
-        ["Modules used", String(stats.jitHits)],
-        ["Modules missing", String(stats.jitMisses)],
+        ["JIT modules", `${stats.jitModulesLoaded} (${(stats.jitModuleBytes / 1048576).toFixed(1)} MB)`],
+        ["JIT hits", String(stats.jitHits)],
+        ["JIT misses", String(stats.jitMisses)],
       ],
     ],
     [
       "Memory",
       [
-        ["Resident", megabytes((stats.ramPoolExtents - stats.ramFreeExtents) * 65536)],
-        ["Pool", megabytes(stats.ramPoolExtents * 65536)],
+        ["Resident", megabytes((stats.ramPoolBlocks - stats.ramFreeBlocks) * 65536)],
+        ["Pool", megabytes(stats.ramPoolBlocks * 65536)],
         ["Paged in", String(stats.ramLoads)],
         ["Paged out", String(stats.ramEvictions)],
       ],
@@ -197,7 +197,7 @@ function showStats(stats: Stats): void {
       [
         ["Taken", String(stats.checkpoints)],
         ["Last pause", `${Math.round(stats.lastCheckpointMs)} ms`],
-        ["Last size", megabytes(stats.lastCheckpointExtents * 65536)],
+        ["Last size", megabytes(stats.lastCheckpointBlocks * 65536)],
       ],
     ],
   ];
@@ -274,7 +274,7 @@ function connect(): void {
     if (state === "failed" || (state === "stopped" && lastDetail !== "")) return;
     // It was running a moment ago: most likely it is back in one
     if (state === "running" || away) goAway();
-    else showOverlay("Reconnecting", "The connection to the machine was lost.", null);
+    else showOverlay("Reconnecting", "Connection lost.", null);
     const delay = RECONNECT_MS[Math.min(reconnects++, RECONNECT_MS.length - 1)];
     setTimeout(connect, delay);
   });
@@ -459,8 +459,8 @@ async function start(): Promise<void> {
   const os = new URLSearchParams(location.search).get("os");
   const name = os ? await create(id, { os }) : await nameOf(id);
   if (name === null) {
-    showOverlay("There is no such machine", "It was deleted, or the address is wrong.", {
-      label: "Choose a system",
+    showOverlay("Machine not found", "It was deleted, or the link is wrong.", {
+      label: "All systems",
       run: () => (location.href = "/"),
     });
     return;

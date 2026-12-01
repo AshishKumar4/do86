@@ -6,6 +6,8 @@ processor, the memory and the devices are emulated in WebAssembly, in the Durabl
 Each machine is one Durable Object. You open it in a browser, and it continues where it stopped
 when you come back.
 
+Try it at [do86.dev](https://do86.dev).
+
 The emulator is [Stratum](https://github.com/AshishKumar4/stratum), my fork of
 [v86](https://github.com/copy/v86).
 

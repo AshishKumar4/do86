@@ -20,15 +20,25 @@ export interface DiskBuffer {
 
 /** Guest RAM in a store, in extents of 64 KiB (src/rust/cpu/ram.rs). */
 export interface RamStore {
-  /** Fill `into` with the extent and return true, or return false if the store has none. */
-  load(extent: number, into: Uint8Array): boolean;
+  /** Fill `into` with the page of 4 KiB and return true, or return false if the store has none. */
+  load(page: number, into: Uint8Array): boolean;
   /** `bytes` is valid until the call returns. */
-  store(extent: number, bytes: Uint8Array): void;
+  store(page: number, bytes: Uint8Array): void;
 }
 
 /** Modules of the JIT that the host compiled earlier (src/rust/jit.rs). */
 export interface JitModules {
-  find(code: Uint8Array, keyLow: number, keyHigh: number, entryPoints: Uint16Array): WebAssembly.Module | undefined;
+  /**
+   * `interpreted` is how many instructions the interpreter executed in the page before this
+   * module was generated: what a host that returns the module would have run as compiled code.
+   */
+  find(
+    code: Uint8Array,
+    keyLow: number,
+    keyHigh: number,
+    entryPoints: Uint16Array,
+    interpreted: number,
+  ): WebAssembly.Module | undefined;
   known_entry_points(keyLow: number, keyHigh: number): Uint16Array | undefined;
 }
 
@@ -117,23 +127,26 @@ export class FetchNetworkAdapter {
 }
 
 export interface RamStats {
-  pool_extents: number;
-  free_extents: number;
-  dirty_extents: number;
+  pool_pages: number;
+  free_pages: number;
+  dirty_pages: number;
   loads: number;
   zero_fills: number;
   evictions: number;
   evictions_written: number;
   restarts: number;
   tlb_flushes: number;
+  /** Pages with compiled code that left the pool. */
+  evicted_code_pages: number;
 }
 
 export interface CPU {
   /** The memory of the emulator. Its buffer is another one after the memory grew. */
   wasm_memory: WebAssembly.Memory;
-  ram_save_changed(store: (extent: number, bytes: Uint8Array) => void, maxExtents: number): boolean;
-  ram_save_low(store: (extent: number, bytes: Uint8Array) => void): void;
-  ram_restore_from_store(storedExtents: Iterable<number>): void;
+  /** Guest RAM is paged in pages of 4 KiB. */
+  ram_save_changed(store: (page: number, bytes: Uint8Array) => void, maxPages: number): boolean;
+  ram_save_low(store: (page: number, bytes: Uint8Array) => void): void;
+  ram_restore_from_store(storedPages: Iterable<number>): void;
   ram_get_stats(): RamStats;
   /**
    * A run of the cpu ends after this much work, or when the guest has nothing to do. Work is
@@ -148,6 +161,10 @@ export interface CPU {
    */
   clock_begin(now: number, real: number, msPerWork: number, maxAhead: number): void;
   clock_now(): number;
+  /** Instructions that the interpreter executed. */
+  get_interpreted_work(): number;
+  /** Of those, the ones in pages whose compiled code the host did not have. */
+  get_unavailable_work(): number;
   /** Ends the run. Returns the work that the cpu did in it. */
   clock_end(): number;
   /** The store has made durable what it was given: eviction may give it more. */

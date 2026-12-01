@@ -3,8 +3,12 @@
 Full x86 PCs emulated by **Stratum** (our v86 fork), one Durable Object per machine. A browser
 connects over a WebSocket, gets the screen as tile updates and sends keyboard and mouse input.
 
-- **Staging**: https://do86-staging.ashishkumarsingh.com (worker `do86-staging`, the default wrangler environment)
-- **Production**: https://do86.ashishkumarsingh.com (worker `do86`, `--env production`)
+- **Staging**: https://staging.do86.dev, also https://do86-staging.ashishkumarsingh.com (worker
+  `do86-staging`, the default wrangler environment)
+- **Production**: https://do86.dev, also https://do86.ashishkumarsingh.com (worker `do86`,
+  `--env production`)
+- Both use the bucket `do86-assets`: images, JIT packs and snapshots are shared, so a snapshot
+  that staging publishes serves production as long as both run the same Stratum build.
 - **do86 repo**: GitHub `AshishKumar4/do86`
 - **stratum repo**: GitHub `AshishKumar4/stratum`, cloned next to do86 (`../stratum`)
 
@@ -35,13 +39,24 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
 - **Storage** (`src/engine/store.ts`): one table of 64 KiB blocks, two rows per block. Kinds: guest
   RAM, video memory, device state, one per drive. A checkpoint commits an epoch; rows of a later
   epoch are deleted at the next start.
-- **Guest RAM** (Stratum `src/rust/cpu/ram.rs`): 64 KiB extents, a pool of 64 MiB in wasm memory,
-  the rest paged through the block store. One conversion from guest physical to host addresses.
+- **Guest RAM** (Stratum `src/rust/cpu/ram.rs`): a pool of 4 KiB frames in wasm memory, 64 MiB,
+  and the other pages paged through the block store. One conversion from guest physical to host
+  addresses. A row of the store holds the pages of 64 KiB of guest memory that have content
+  (`src/engine/ram-pages.ts`), so a checkpoint writes a row per group, not per page, and only
+  the bytes of pages that changed. `Checkpoint.format` says how RAM lies in the store; a
+  checkpoint of another form is dropped and the machine boots from its disks.
 - **JIT**: a module covers one page and its bytes depend only on the code. The engine finds
   modules of earlier runs by SHA-256 (`src/engine/jit.ts`); the supervisor keeps them per kind of
-  machine in R2 (`src/worker/jit-pack.ts`) and reloads the engine with them (`generation`). A
-  pack has versions that do not change, one per update, and a pointer to the newest.
-  The bucket keeps a version for a day after another became the newest.
+  machine in R2 (`src/worker/jit-pack.ts`) and reloads the engine with them (`generation`) when
+  the engine has interpreted about 8 s worth of code that it had generated a module for and
+  could not run (`RELOAD_AFTER_UNAVAILABLE`, Stratum `get_unavailable_work`), and the newest
+  version would give it other modules than it has (`PackVersion.selection`). A pack has
+  versions that do not change, one per update, and a pointer to the newest. The bucket keeps a
+  version for a day after another became the newest. An engine holds few modules (see Platform
+  facts), so a pack ranks them: Stratum says how many instructions were interpreted in a page
+  before its module was generated, the pack adds that to the module's `work`, and halves the
+  work of a module that a machine neither ran nor missed since its last report. The modules
+  with the most work per byte are loaded.
 - **Snapshots** (`src/engine/snapshot.ts`): the checkpoint of a booted machine in R2. A new machine
   of the same catalog system (`Stored.os`) with no checkpoint of its own copies it and continues
   from there. Each publication is a revision of its own; the manifest names the current one.
@@ -52,6 +67,10 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
   snapshots are keyed by it, so they survive deploys that leave the emulator alone.
 - **Checkpoints** write most changed memory while the machine runs and stop it only for the rest
   (`Machine.save`). Blocks count only when their epoch is committed, so the early writes are safe.
+- **Keys** reach the guest one at a time (`Machine.pressKey`): a release no sooner than 30 ms of
+  guest time after its press. A page that types text and the test send both together, and a
+  guest that polls the keyboard and keeps the last byte saw only the release. The boot menu of
+  ToaruOS never took Enter that way.
 - **Protocol** (`src/shared/protocol.ts`) and **catalog** (`src/shared/catalog.ts`) are shared by
   the Worker, the engine and the browser. The catalog is the only list of systems.
 
@@ -78,6 +97,11 @@ Do not assume platform behaviour. These were measured; measure again before you 
   without the platform looking at anything else: no screen, no stats, no answer to `report()`
   for as long as the guest executed. One `await scheduler.wait(0)` per call lets the rest
   through (`MachineDO.run`).
+- **A guest uses few of the pages that lie next to each other.** With a pool of 64 KiB units, a
+  Lubuntu desktop that did nothing loaded 1000 units and evicted 1000 every second, executed 5
+  to 8 million instructions per second, and had used 2.1 of the 16 pages of a unit when it left
+  the pool. Every unit that left took the compiled code of its pages with it: 700 to 1200 code
+  pages per second. The pool holds single pages since (measured 2026-12-01).
 - **A guest does not see a stall.** The clock of the machine followed real time also across the
   seconds in which the machine stood still (a save, a publication, a slice that waited for
   `tend`). Lubuntu's kernel reported "soft lockup - CPU#0 stuck for 23s" three times in its first
@@ -91,6 +115,11 @@ Do not assume platform behaviour. These were measured; measure again before you 
   taken from the few turns that did not page: Slax showed 500 million instructions per second
   and executed 29 million, with turns of 70 ms. Only the wait for the storage is left out now
   (`Clock.waited`).
+- **A module is 30 to 50 KB, and a boot makes thousands.** A cold boot of FreeBSD generated
+  1900 modules in five minutes; the 4 MiB that an engine loads are 84 of them. Loaded by "what
+  was generated last", 70 to 98 modules got 0, 11 and 79 hits in three generations: code of a
+  boot runs once. Hence the ranking by interpreted work (see JIT above), which favours the code
+  that runs all the time over the code of the moment.
 - **New code runs interpreted until the engine is loaded again.** A cold boot of a desktop Linux
   executes new code all the time and runs at 30 to 70 million instructions per second. A machine
   from a snapshot starts with the JIT modules of the boot before it.
@@ -138,8 +167,15 @@ Do not assume platform behaviour. These were measured; measure again before you 
   would give an engine a clock, is one of them. `udp_ingress` is not.
 - **Inbound TCP** reaches the `connect()` handler only through a Spectrum application with a Worker
   origin (Pro or Business zone, one per zone, one port). There is none yet.
-- **Runtime WebAssembly compilation is blocked.** Modules compile only when the Worker Loader
-  loads them (`{ wasm: ArrayBuffer }`).
+- **Runtime WebAssembly compilation is blocked**, in the Worker and in a loaded worker alike
+  ("Wasm code generation disallowed by embedder"). Modules compile only when the Worker Loader
+  loads them (`{ wasm: ArrayBuffer }`). A compiled module does not go from one isolate to
+  another either: returned over RPC it fails with "Unable to deserialize cloned data"
+  (measured 2026-12-01). So new compiled code reaches a machine only with a new engine isolate.
+- **Compiled JIT modules take about five times their size.** In V8 the modules of a pack took
+  twice their bytes when loaded and 4.6 times when compiled, before any of them was optimised
+  (Node 22, 306 modules, 8 MB). The cost follows the bytes, not the number of modules: one
+  module for all would save nothing.
 - **Bindings for the facet**: `ctx.exports.X({ props })`, not `ctx.exports.X`.
 - **Engine logs** reach the Worker log only through the `tails` entrypoint (`EngineLog`), and
   only when an invocation of the engine ends. `wrangler tail` drops events under load, so failed
@@ -213,7 +249,7 @@ Do not assume platform behaviour. These were measured; measure again before you 
 bun install
 bun run typecheck
 bun run deploy:staging                      # build + wrangler deploy (staging)
-bun scripts/e2e.ts do86-staging.ashishkumarsingh.com [--os a,b] [--seconds N] [--only boot]
+bun scripts/e2e.ts staging.do86.dev [--os a,b] [--seconds N] [--only boot]
 DO86_ADMIN_TOKEN=... bun scripts/e2e.ts <host> --only boot --publish   # snapshots for what boots
 bun scripts/shots.ts                        # last e2e screens and boot times → the landing page
 bun scripts/images.ts                       # catalog images → R2 bucket do86-assets, images/

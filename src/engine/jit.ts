@@ -17,8 +17,21 @@ export interface JitUnit {
   code: Uint8Array;
 }
 
+/** What an engine has for the pack of its kind of machine. */
+export interface JitReport {
+  /** Modules that were generated and not found. */
+  units: JitUnit[];
+  /** The hashes of the loaded modules that ran. */
+  used: string[];
+  /**
+   * For the modules that were not found, by hash: how many instructions were interpreted in
+   * their code. It is what loading the module would have saved.
+   */
+  interpreted: Array<{ hash: string; instructions: number }>;
+}
+
 /** New modules are kept up to this size until the worker takes them. */
-const MAX_PENDING_BYTES = 8 * 1024 * 1024;
+const MAX_PENDING_BYTES = 4 * 1024 * 1024;
 
 export class Jit implements JitModules {
   readonly modulesLoaded = modules.size;
@@ -30,6 +43,7 @@ export class Jit implements JitModules {
   private readonly used = new Set<string>();
   /** Hashes of the modules that were not found: each is kept for the worker once. */
   private readonly missing = new Set<string>();
+  private readonly interpreted = new Map<string, number>();
   private pending: JitUnit[] = [];
   private pendingBytes = 0;
 
@@ -41,7 +55,13 @@ export class Jit implements JitModules {
     }
   }
 
-  find(code: Uint8Array, keyLow: number, keyHigh: number, entryPoints: Uint16Array): WebAssembly.Module | undefined {
+  find(
+    code: Uint8Array,
+    keyLow: number,
+    keyHigh: number,
+    entryPoints: Uint16Array,
+    interpreted: number,
+  ): WebAssembly.Module | undefined {
     const hash = createHash("sha256").update(code).digest("hex");
     const module = modules.get(hash);
     if (module) {
@@ -51,6 +71,10 @@ export class Jit implements JitModules {
     }
 
     this.misses++;
+    // The page is generated again each time it has been interpreted for long enough
+    if (this.missing.has(hash) || this.pendingBytes + code.length <= MAX_PENDING_BYTES) {
+      this.interpreted.set(hash, (this.interpreted.get(hash) ?? 0) + interpreted);
+    }
     if (!this.missing.has(hash) && this.pendingBytes + code.length <= MAX_PENDING_BYTES) {
       this.missing.add(hash);
       this.pending.push({ hash, keyLow, keyHigh, entryPoints: Array.from(entryPoints), code: code.slice() });
@@ -63,13 +87,14 @@ export class Jit implements JitModules {
     return this.known.get(keyHigh)?.get(keyLow);
   }
 
-  /** The modules that were generated and not found, and the hashes of those that were used. */
-  take(): { units: JitUnit[]; used: string[] } {
-    const units = this.pending;
-    const used = [...this.used];
+  /** What happened since the last call. */
+  take(): JitReport {
+    const interpreted = Array.from(this.interpreted, ([hash, instructions]) => ({ hash, instructions }));
+    const report = { units: this.pending, used: [...this.used], interpreted };
     this.pending = [];
     this.pendingBytes = 0;
     this.used.clear();
-    return { units, used };
+    this.interpreted.clear();
+    return report;
   }
 }

@@ -12,7 +12,7 @@ import vgabios from "../../dist/engine/vgabios.bin";
 import type { Engine, Report, SnapshotManifest } from "../engine";
 import type { MachineSpec } from "../shared/catalog";
 import type { Env } from "./env";
-import { NO_PACK, newestVersion, packKey, packModules, readPack, updatePack } from "./jit-pack";
+import { NO_PACK, newestVersion, packKey, packModules, readPack, updatePack, type PackVersion } from "./jit-pack";
 
 const ENGINE = "engine";
 const ENGINE_COMPATIBILITY_DATE = "2026-11-01";
@@ -43,14 +43,22 @@ const CHECKPOINT_MAX_MS = 60_000;
 const CHECKPOINT_SHARE = 0.1;
 /** A machine that nobody is connected to is saved and stopped after this long. */
 const UNATTENDED_MS = 60_000;
-/** The engine is loaded again when the JIT has generated this many modules that it could not run. */
+/**
+ * An object that the platform restarts loads the newest JIT modules if the JIT has generated
+ * this many that it could not run: its engine is loaded anew then in any case.
+ */
 const OPTIMIZE_MIN_UNITS = 24;
 /**
- * Each generation of the engine runs longer before the next: 1 min, 3 min, 9 min, then 15 min.
- * Loading new modules stops the machine for a second or two, and the platform resets the object
- * once more some seconds after, because the engine is a new isolate then.
+ * The engine is loaded again with new JIT modules when it has interpreted this many
+ * instructions of code that it had generated a module for and could not run. That is about 8 s
+ * of work, which is what loading costs: a restart of a second or two, and one more by the
+ * platform some seconds later, because the engine is a new isolate then. Whoever pays the price
+ * of loading when he has lost as much without it never pays more than twice the best. Each
+ * generation of the engine waits half as long again, up to sixteen times: code that changes
+ * all the time is not worth following.
  */
-const optimizeAfterMs = (generation: number) => Math.min(60_000 * 3 ** generation, 900_000);
+const RELOAD_AFTER_UNAVAILABLE = 400e6;
+const reloadAfterUnavailable = (generation: number) => RELOAD_AFTER_UNAVAILABLE * Math.min(1.5 ** generation, 16);
 /**
  * Loading the engine again stops the machine for a second or two. It waits for a moment in
  * which nobody has typed or moved the mouse for this long, looks for one this often, and stops
@@ -75,6 +83,8 @@ interface Stored {
    * platform moves every new isolate that computes hard, which resets this object once more.
    */
   pack?: string;
+  /** Which modules the engine gets from that version (PackVersion.selection). */
+  selection?: string;
   /** How many modules the JIT has generated for the machine since its engine was loaded with that version. */
   newUnits?: number;
 }
@@ -107,6 +117,8 @@ export class MachineDO extends DurableObject<Env> {
   private unattendedSince: number | null = null;
   /** Since when the engine waits to be loaded again with new JIT modules, or null if it does not. */
   private reloadWantedSince: number | null = null;
+  /** The JIT modules of the engine are collected when it has interpreted this much that it had a module generated for. */
+  private collectAfter = Infinity;
   /** This object is about to start again (see restart): it takes no more work. */
   private restarting = false;
   /** Counts the slices that were begun or ended from outside: only the last one runs the machine. */
@@ -201,8 +213,7 @@ export class MachineDO extends DurableObject<Env> {
           await engine.reset(stored.spec, stored.generation);
           return this.started();
         case "optimize":
-          await this.collectJit(stored);
-          if ((this.stored?.newUnits ?? 0) > 0) await this.reload(stored);
+          if (this.gains(await this.collectJit(stored))) await this.reload(stored);
       }
     });
   }
@@ -320,10 +331,21 @@ export class MachineDO extends DurableObject<Env> {
     if (!this.running) return;
     const engine = this.engine(stored);
     const now = Date.now();
-    if (this.reloadWantedSince === null && now - this.startedAt >= optimizeAfterMs(stored.generation)) {
+    const unavailable = (await engine.report()).stats?.unavailableInstructions ?? 0;
+    if (this.reloadWantedSince === null && unavailable >= this.collectAfter) {
+      const reloadAfter = reloadAfterUnavailable(stored.generation);
       // The machine runs as well without the modules that are lost here
-      await this.collectJit(stored).catch((error: Error) => console.error(`Collecting JIT modules failed: ${error.message}`));
-      if ((this.stored?.newUnits ?? 0) >= OPTIMIZE_MIN_UNITS) this.reloadWantedSince = now;
+      const newest = await this.collectJit(stored).catch((error: Error) => {
+        console.error(`Collecting JIT modules failed: ${error.message}`);
+        return null;
+      });
+      if (unavailable >= reloadAfter && this.gains(newest)) {
+        this.reloadWantedSince = now;
+      } else {
+        // Half way, the modules are in the pack for the case that the platform restarts this
+        // object. Later, nothing that it generated would be loaded: asked again after as much more
+        this.collectAfter = unavailable < reloadAfter ? reloadAfter : unavailable + reloadAfter;
+      }
     }
     const reloadWantedSince = this.reloadWantedSince;
     const quiet = async () =>
@@ -372,10 +394,15 @@ export class MachineDO extends DurableObject<Env> {
     // The engine is loaded anew here in any case. If the machine has generated enough modules
     // since the last time, it gets the newest ones: that saves the restart that `tend` would make
     const enough = (now.newUnits ?? 0) >= OPTIMIZE_MIN_UNITS;
-    const version = now.pack === undefined || enough ? await newestVersion(this.env.BUCKET, key) : now.pack;
-    if (version !== now.pack) {
-      const generation = now.pack === undefined ? now.generation : now.generation + 1;
-      this.ctx.storage.kv.put<Stored>("machine", { ...now, pack: version, newUnits: 0, generation });
+    let version = now.pack;
+    if (version === undefined || enough) {
+      const newest = await newestVersion(this.env.BUCKET, key);
+      // The same modules under another version would be a new isolate for nothing
+      if (version === undefined || newest.selection !== now.selection) {
+        const generation = version === undefined ? now.generation : now.generation + 1;
+        this.ctx.storage.kv.put<Stored>("machine", { ...now, pack: newest.version, selection: newest.selection, newUnits: 0, generation });
+        version = newest.version;
+      }
     }
     return this.env.LOADER.get(`${engineId}-${version}-${this.ctx.id.toString()}`, async () => {
       // Read when the loader asks, not kept: a pack is megabytes, and the objects of all
@@ -433,7 +460,12 @@ export class MachineDO extends DurableObject<Env> {
   /** The version of the JIT pack that the engine is loaded with from now on. Undefined: the newest, when it is loaded next. */
   private keepPack(pack: string | undefined): void {
     const stored = this.stored;
-    if (stored) this.ctx.storage.kv.put<Stored>("machine", { ...stored, pack, newUnits: 0 });
+    if (stored) this.ctx.storage.kv.put<Stored>("machine", { ...stored, pack, selection: pack === NO_PACK ? "" : undefined, newUnits: 0 });
+  }
+
+  /** An engine that is loaded with the newest version of the pack gets other modules than this one has. */
+  private gains(newest: PackVersion | null): boolean {
+    return newest !== null && newest.selection !== this.stored?.selection;
   }
 
   private async start(): Promise<void> {
@@ -489,20 +521,27 @@ export class MachineDO extends DurableObject<Env> {
     this.saveMs = 0;
     this.unattendedSince = null;
     this.reloadWantedSince = null;
+    this.collectAfter = reloadAfterUnavailable(this.machine.generation) / 2;
     // The alarm runs the machine from here
     await this.ctx.storage.setAlarm(Date.now());
   }
 
   /** Save the machine and unload the engine. The next connection continues it, with the newest JIT modules. */
   private async sleep(stored: Stored): Promise<void> {
-    await this.unload(stored, "stopped", "The machine is saved. Connect to continue.");
+    await this.unload(stored, "stopped", "Saved. Reconnect to resume.");
     this.keepPack(undefined);
   }
 
   /** Save the machine and start this object again, so that the next connection loads the engine with the current pack. */
   private async reload(stored: Stored): Promise<void> {
-    await this.unload(stored, "optimizing", "Loading compiled code. The machine continues in a moment.");
-    this.ctx.storage.kv.put<Stored>("machine", { ...stored, generation: stored.generation + 1, pack: undefined, newUnits: 0 });
+    await this.unload(stored, "optimizing", "Loading compiled code. Back in a few seconds.");
+    this.ctx.storage.kv.put<Stored>("machine", {
+      ...stored,
+      generation: stored.generation + 1,
+      pack: undefined,
+      selection: undefined,
+      newUnits: 0,
+    });
     this.restart("new JIT modules");
   }
 
@@ -526,13 +565,18 @@ export class MachineDO extends DurableObject<Env> {
     await this.ctx.storage.deleteAlarm();
   }
 
-  /** Move the modules that the JIT generated from the engine to the pack. */
-  private async collectJit(stored: Stored): Promise<void> {
-    if (!this.running) return;
-    const { units, used } = await this.engine(stored).takeJit();
-    if (units.length + used.length === 0) return;
-    await updatePack(this.env.BUCKET, await packKey(emulator, stored.spec), units, used);
+  /**
+   * Move the modules that the JIT generated from the engine to the pack. Returns the version
+   * that this made, or null if the engine had nothing for the pack.
+   */
+  private async collectJit(stored: Stored): Promise<PackVersion | null> {
+    if (!this.running) return null;
+    const report = await this.engine(stored).takeJit();
+    if (report.units.length + report.used.length + report.interpreted.length === 0) return null;
+    const newest = await updatePack(this.env.BUCKET, await packKey(emulator, stored.spec), report);
     const now = this.stored;
-    if (now && units.length > 0) this.ctx.storage.kv.put<Stored>("machine", { ...now, newUnits: (now.newUnits ?? 0) + units.length });
+    const added = report.units.length;
+    if (now && added > 0) this.ctx.storage.kv.put<Stored>("machine", { ...now, newUnits: (now.newUnits ?? 0) + added });
+    return newest;
   }
 }

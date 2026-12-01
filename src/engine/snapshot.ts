@@ -9,6 +9,7 @@
 // Every publication is a revision of its own. The manifest names the revision that new machines
 // continue from, and it is replaced only when all parts of a new revision are in the bucket.
 
+import { isGroupRow } from "./ram-pages";
 import { BLOCK_SIZE, Kind, SYNC_BYTES, type BlockStore } from "./store";
 
 export interface SnapshotManifest {
@@ -17,6 +18,8 @@ export interface SnapshotManifest {
   spec: string;
   stateBytes: number;
   clockMs: number;
+  /** How its guest RAM lies in the blocks (RAM_FORMAT). */
+  format: number;
   parts: number;
   blocks: number;
   bytes: number;
@@ -121,10 +124,12 @@ export async function importSnapshot(
         const entry = 4 + i * ENTRY_BYTES;
         const kind = view.getUint8(entry);
         const length = view.getUint32(entry + 5, true);
-        if (!KINDS.has(kind) || length > BLOCK_SIZE || at + length > part.length) {
+        const block = part.subarray(at, Math.min(at + length, part.length));
+        const sound = kind === Kind.ram ? isGroupRow(block) : length <= BLOCK_SIZE;
+        if (!KINDS.has(kind) || block.length !== length || !sound) {
           throw new Error(`A part of the snapshot ${name} is damaged`);
         }
-        store.write(kind, view.getUint32(entry + 1, true), part.subarray(at, at + length));
+        store.write(kind, view.getUint32(entry + 1, true), block);
         at += length;
         blocks++;
         if (store.unsyncedBytes >= SYNC_BYTES) await store.sync();

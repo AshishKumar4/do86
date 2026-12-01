@@ -8835,7 +8835,7 @@ function make_linux_boot_rom(real_mode_segment, heap_end) {
 }
 
 // src/cpu.js
-var RAM_EXTENT_SIZE = 65536, RAM_PINNED_EXTENTS = 1048576 / RAM_EXTENT_SIZE, RAM_SIZE_MAX = 3758096384, FINALIZE_PENDING = 0, FINALIZE_DONE = 1, FINALIZE_UNAVAILABLE = 2;
+var RAM_PAGE_SIZE = 4096, RAM_PINNED_PAGES = 1048576 / RAM_PAGE_SIZE, VIDEO_CHUNK_SIZE = 65536, RAM_SIZE_MAX = 3758096384, FINALIZE_PENDING = 0, FINALIZE_DONE = 1, FINALIZE_UNAVAILABLE = 2;
 function CPU23(bus, wm, stop_idling) {
   this.stop_idling = stop_idling, this.wm = wm, this.wasm_patch(), this.create_jit_imports();
   let memory = this.wm.exports.memory;
@@ -8877,7 +8877,7 @@ CPU23.prototype.mmap_write128 = function(addr, value0, value1, value2, value3) {
 };
 CPU23.prototype.for_each_ram_piece = function(addr, length, for_writing, f) {
   for (let done = 0; done < length; ) {
-    let piece_addr = addr + done >>> 0, count = Math.min(length - done, RAM_EXTENT_SIZE - (piece_addr & RAM_EXTENT_SIZE - 1)), host = this.ram_host(piece_addr, for_writing) >>> 0;
+    let piece_addr = addr + done >>> 0, count = Math.min(length - done, RAM_PAGE_SIZE - (piece_addr & RAM_PAGE_SIZE - 1)), host = this.ram_host(piece_addr, for_writing) >>> 0;
     this.in_mapped_range(host) || f(host, done, count), done += count;
   }
 };
@@ -8897,36 +8897,36 @@ CPU23.prototype.zero_memory = function(addr, length) {
     this.jit_dirty_cache(host, host + count), this.mem8.fill(0, host, host + count);
   });
 };
-CPU23.prototype.ram_save_changed = function(store, max_extents) {
-  for (let saved = 0; saved < max_extents; ) {
-    let count = this.ram_take_dirty(max_extents - saved);
+CPU23.prototype.ram_save_changed = function(store, max_pages) {
+  for (let saved = 0; saved < max_pages; ) {
+    let count = this.ram_take_dirty(max_pages - saved);
     if (count === 0)
       return !0;
     let list = new Uint32Array(this.wasm_memory.buffer, this.ram_dirty_list(), 2 * count);
     for (let i = 0; i < count; i++)
-      store(list[2 * i], this.mem8.subarray(list[2 * i + 1], list[2 * i + 1] + RAM_EXTENT_SIZE));
+      store(list[2 * i], this.mem8.subarray(list[2 * i + 1], list[2 * i + 1] + RAM_PAGE_SIZE));
     saved += count;
   }
   return !1;
 };
 CPU23.prototype.ram_save_low = function(store) {
-  for (let extent = 0; extent < RAM_PINNED_EXTENTS; extent++) {
-    let host = extent * RAM_EXTENT_SIZE;
-    this.in_mapped_range(host) || store(extent, this.mem8.subarray(host, host + RAM_EXTENT_SIZE));
+  for (let page = 0; page < RAM_PINNED_PAGES; page++) {
+    let host = page * RAM_PAGE_SIZE;
+    this.in_mapped_range(host) || store(page, this.mem8.subarray(host, host + RAM_PAGE_SIZE));
   }
 };
-CPU23.prototype.ram_restore_from_store = function(stored_extents) {
-  let bitmap = new Uint8Array(this.wasm_memory.buffer, this.ram_stored_bitmap(), 8192);
+CPU23.prototype.ram_restore_from_store = function(stored_pages) {
+  let bitmap = new Uint8Array(this.wasm_memory.buffer, this.ram_stored_bitmap(), 131072);
   bitmap.fill(0);
-  for (let extent of stored_extents)
-    bitmap[extent >> 3] |= 1 << (extent & 7);
+  for (let page of stored_pages)
+    bitmap[page >> 3] |= 1 << (page & 7);
   this.ram_restore(), this.jit_clear_all_funcs();
 };
 CPU23.prototype.video_memory_unsaved = function() {
   return new Uint16Array(
     this.wasm_memory.buffer,
     this.svga_unsaved_bitmap(),
-    this.devices.vga.vga_memory_size / RAM_EXTENT_SIZE
+    this.devices.vga.vga_memory_size / VIDEO_CHUNK_SIZE
   );
 };
 CPU23.prototype.video_memory_mark_unsaved = function() {
@@ -8938,30 +8938,31 @@ CPU23.prototype.video_memory_save_changed = function(store, max_chunks) {
     if (unsaved[chunk]) {
       if (saved === max_chunks)
         return !1;
-      unsaved[chunk] = 0, store(chunk, memory.subarray(chunk * RAM_EXTENT_SIZE, (chunk + 1) * RAM_EXTENT_SIZE)), saved++;
+      unsaved[chunk] = 0, store(chunk, memory.subarray(chunk * VIDEO_CHUNK_SIZE, (chunk + 1) * VIDEO_CHUNK_SIZE)), saved++;
     }
   return !0;
 };
 CPU23.prototype.video_memory_restore = function(load) {
   let unsaved = this.video_memory_unsaved(), memory = this.devices.vga.svga_memory;
   for (let chunk = 0; chunk < unsaved.length; chunk++) {
-    let into = memory.subarray(chunk * RAM_EXTENT_SIZE, (chunk + 1) * RAM_EXTENT_SIZE);
+    let into = memory.subarray(chunk * VIDEO_CHUNK_SIZE, (chunk + 1) * VIDEO_CHUNK_SIZE);
     load(chunk, into) || into.fill(0), unsaved[chunk] = 0;
   }
   this.svga_mark_dirty();
 };
 CPU23.prototype.ram_get_stats = function() {
-  let stats = new Uint32Array(this.wasm_memory.buffer, this.ram_stats(), 9);
+  let stats = new Uint32Array(this.wasm_memory.buffer, this.ram_stats(), 10);
   return {
-    pool_extents: stats[0],
-    free_extents: stats[1],
-    dirty_extents: stats[2],
+    pool_pages: stats[0],
+    free_pages: stats[1],
+    dirty_pages: stats[2],
     loads: stats[3],
     zero_fills: stats[4],
     evictions: stats[5],
     evictions_written: stats[6],
     restarts: stats[7],
-    tlb_flushes: stats[8]
+    tlb_flushes: stats[8],
+    evicted_code_pages: stats[9]
   };
 };
 CPU23.prototype.clear_opstats = function() {
@@ -8979,7 +8980,7 @@ CPU23.prototype.wasm_patch = function() {
     let f = get_optional_import(name);
     return console.assert(f, "Missing import: " + name), f;
   };
-  this.reset_cpu = get_import("reset_cpu"), this.getiopl = get_import("getiopl"), this.get_eflags = get_import("get_eflags"), this.handle_irqs = get_import("handle_irqs"), this.main_loop = get_import("main_loop"), this.set_jit_config = get_import("set_jit_config"), this.read8 = get_import("guest_read8"), this.read16 = get_import("guest_read16"), this.read32s = get_import("guest_read32s"), this.write8 = get_import("guest_write8"), this.write16 = get_import("guest_write16"), this.write32 = get_import("guest_write32"), this.in_mapped_range = get_import("in_mapped_range"), this.fpu_load_tag_word = get_import("fpu_load_tag_word"), this.fpu_load_status_word = get_import("fpu_load_status_word"), this.fpu_get_sti_f64 = get_import("fpu_get_sti_f64"), this.translate_address_system_read = get_import("translate_address_system_read_js"), this.get_seg_cs = get_import("get_seg_cs"), this.get_real_eip = get_import("get_real_eip"), this.clear_tlb = get_import("clear_tlb"), this.full_clear_tlb = get_import("full_clear_tlb"), this.update_state_flags = get_import("update_state_flags"), this.set_tsc = get_import("set_tsc"), this.store_current_tsc = get_import("store_current_tsc"), this.set_cpuid_level = get_import("set_cpuid_level"), this.device_raise_irq = get_import("device_raise_irq"), this.device_lower_irq = get_import("device_lower_irq"), this.apic_timer = get_import("apic_timer"), this.smp_init = get_import("smp_init"), this.smp_state_addr = get_import("smp_state_addr"), this.smp_state_size = get_import("smp_state_size"), this.jit_clear_cache = get_import("jit_clear_cache_js"), this.jit_dirty_cache = get_import("jit_dirty_cache"), this.codegen_finalize_finished = get_import("codegen_finalize_finished"), this.jit_unit_description = get_import("jit_unit_description"), this.allocate_memory = get_import("allocate_memory"), this.is_memory_zeroed = get_import("is_memory_zeroed"), this.ram_init = get_import("ram_init"), this.ram_host = get_import("ram_host"), this.ram_restore = get_import("ram_restore"), this.ram_stored_bitmap = get_import("ram_stored_bitmap"), this.ram_take_dirty = get_import("ram_take_dirty"), this.ram_dirty_list = get_import("ram_dirty_list"), this.ram_stats = get_import("ram_stats"), this.ram_writes_synced = get_import("ram_writes_synced"), this.set_main_loop_work = get_import("set_main_loop_work"), this.clock_begin = get_import("clock_begin"), this.clock_now = get_import("clock_now"), this.clock_end = get_import("clock_end"), this.svga_allocate_memory = get_import("svga_allocate_memory"), this.svga_allocate_dest_buffer = get_import("svga_allocate_dest_buffer"), this.svga_fill_pixel_buffer = get_import("svga_fill_pixel_buffer"), this.svga_fill_pixel_buffer_8bpp = get_import("svga_fill_pixel_buffer_8bpp"), this.svga_palette_get_ptr = get_import("svga_palette_get_ptr"), this.svga_mark_dirty = get_import("svga_mark_dirty"), this.svga_unsaved_bitmap = get_import("svga_unsaved_bitmap"), this.get_pic_addr_master = get_import("get_pic_addr_master"), this.get_pic_addr_slave = get_import("get_pic_addr_slave"), this.get_apic_addr = get_import("get_apic_addr"), this.get_ioapic_addr = get_import("get_ioapic_addr"), this.zstd_create_ctx = get_import("zstd_create_ctx"), this.zstd_get_src_ptr = get_import("zstd_get_src_ptr"), this.zstd_free_ctx = get_import("zstd_free_ctx"), this.zstd_read = get_import("zstd_read"), this.zstd_read_free = get_import("zstd_read_free");
+  this.reset_cpu = get_import("reset_cpu"), this.getiopl = get_import("getiopl"), this.get_eflags = get_import("get_eflags"), this.handle_irqs = get_import("handle_irqs"), this.main_loop = get_import("main_loop"), this.set_jit_config = get_import("set_jit_config"), this.read8 = get_import("guest_read8"), this.read16 = get_import("guest_read16"), this.read32s = get_import("guest_read32s"), this.write8 = get_import("guest_write8"), this.write16 = get_import("guest_write16"), this.write32 = get_import("guest_write32"), this.in_mapped_range = get_import("in_mapped_range"), this.fpu_load_tag_word = get_import("fpu_load_tag_word"), this.fpu_load_status_word = get_import("fpu_load_status_word"), this.fpu_get_sti_f64 = get_import("fpu_get_sti_f64"), this.translate_address_system_read = get_import("translate_address_system_read_js"), this.get_seg_cs = get_import("get_seg_cs"), this.get_real_eip = get_import("get_real_eip"), this.clear_tlb = get_import("clear_tlb"), this.full_clear_tlb = get_import("full_clear_tlb"), this.update_state_flags = get_import("update_state_flags"), this.set_tsc = get_import("set_tsc"), this.store_current_tsc = get_import("store_current_tsc"), this.set_cpuid_level = get_import("set_cpuid_level"), this.device_raise_irq = get_import("device_raise_irq"), this.device_lower_irq = get_import("device_lower_irq"), this.apic_timer = get_import("apic_timer"), this.smp_init = get_import("smp_init"), this.smp_state_addr = get_import("smp_state_addr"), this.smp_state_size = get_import("smp_state_size"), this.jit_clear_cache = get_import("jit_clear_cache_js"), this.jit_dirty_cache = get_import("jit_dirty_cache"), this.codegen_finalize_finished = get_import("codegen_finalize_finished"), this.jit_unit_description = get_import("jit_unit_description"), this.allocate_memory = get_import("allocate_memory"), this.is_memory_zeroed = get_import("is_memory_zeroed"), this.ram_init = get_import("ram_init"), this.ram_host = get_import("ram_host"), this.ram_restore = get_import("ram_restore"), this.ram_stored_bitmap = get_import("ram_stored_bitmap"), this.ram_take_dirty = get_import("ram_take_dirty"), this.ram_dirty_list = get_import("ram_dirty_list"), this.ram_stats = get_import("ram_stats"), this.ram_writes_synced = get_import("ram_writes_synced"), this.set_main_loop_work = get_import("set_main_loop_work"), this.clock_begin = get_import("clock_begin"), this.clock_now = get_import("clock_now"), this.clock_end = get_import("clock_end"), this.get_interpreted_work = get_import("get_interpreted_work"), this.get_unavailable_work = get_import("get_unavailable_work"), this.svga_allocate_memory = get_import("svga_allocate_memory"), this.svga_allocate_dest_buffer = get_import("svga_allocate_dest_buffer"), this.svga_fill_pixel_buffer = get_import("svga_fill_pixel_buffer"), this.svga_fill_pixel_buffer_8bpp = get_import("svga_fill_pixel_buffer_8bpp"), this.svga_palette_get_ptr = get_import("svga_palette_get_ptr"), this.svga_mark_dirty = get_import("svga_mark_dirty"), this.svga_unsaved_bitmap = get_import("svga_unsaved_bitmap"), this.get_pic_addr_master = get_import("get_pic_addr_master"), this.get_pic_addr_slave = get_import("get_pic_addr_slave"), this.get_apic_addr = get_import("get_apic_addr"), this.get_ioapic_addr = get_import("get_ioapic_addr"), this.zstd_create_ctx = get_import("zstd_create_ctx"), this.zstd_get_src_ptr = get_import("zstd_get_src_ptr"), this.zstd_free_ctx = get_import("zstd_free_ctx"), this.zstd_read = get_import("zstd_read"), this.zstd_read_free = get_import("zstd_read_free");
 };
 CPU23.prototype.jit_force_generate = function(addr) {
   if (!this.jit_force_generate_unsafe) {
@@ -9107,7 +9108,7 @@ CPU23.prototype.create_memory = function(size, minimum_size, pool_size) {
     throw new Error("Memory of 2 GB or more needs a smaller memory pool");
   console.assert(this.memory_size[0] === 0, "Expected uninitialised memory"), this.guest_memory_size = size, this.memory_size[0] = pool_size;
   let memory_offset = this.allocate_memory(pool_size);
-  this.ram_init(size / RAM_EXTENT_SIZE, pool_size / RAM_EXTENT_SIZE), this.mem8 = view(Uint8Array, this.wasm_memory, memory_offset, pool_size), this.mem32s = view(Uint32Array, this.wasm_memory, memory_offset, pool_size >> 2);
+  this.ram_init(size / RAM_PAGE_SIZE, pool_size / RAM_PAGE_SIZE), this.mem8 = view(Uint8Array, this.wasm_memory, memory_offset, pool_size), this.mem32s = view(Uint32Array, this.wasm_memory, memory_offset, pool_size >> 2);
 };
 CPU23.prototype.init = function(settings, device_bus) {
   this.ram_store = settings.ram_store, this.jit_modules = settings.jit_modules, this.create_memory(
@@ -9357,7 +9358,7 @@ CPU23.prototype.codegen_finalize = function(wasm_table_index, start, state_flags
   ptr >>>= 0, len >>>= 0, wasm_table_index >= 0 && wasm_table_index < WASM_TABLE_SIZE;
   let code = new Uint8Array(this.wasm_memory.buffer, ptr, len);
   if (this.jit_modules) {
-    let unit = new Uint32Array(this.wasm_memory.buffer, this.jit_unit_description(), 3), entry_points = new Uint16Array(this.wasm_memory.buffer, unit.byteOffset + 12, unit[2]), module2 = this.jit_modules.find(code, unit[0], unit[1], entry_points);
+    let unit = new Uint32Array(this.wasm_memory.buffer, this.jit_unit_description(), 4), entry_points = new Uint16Array(this.wasm_memory.buffer, unit.byteOffset + 16, unit[3]), module2 = this.jit_modules.find(code, unit[0], unit[1], entry_points, unit[2]);
     if (!module2)
       return FINALIZE_UNAVAILABLE;
     let f = new WebAssembly.Instance(module2, { e: this.jit_imports }).exports.f;
@@ -12434,8 +12435,8 @@ function V86(options) {
       cpu.mmap_write128(addr, value0, value1, value2, value3);
     },
     // Paged guest RAM (options.ram_store, see src/rust/cpu/ram.rs)
-    ram_load: (extent, ptr) => +options.ram_store.load(extent, new Uint8Array(wasm_memory.buffer, ptr, 65536)),
-    ram_store: (extent, ptr) => options.ram_store.store(extent, new Uint8Array(wasm_memory.buffer, ptr, 65536)),
+    ram_load: (page, ptr) => +options.ram_store.load(page, new Uint8Array(wasm_memory.buffer, ptr, 4096)),
+    ram_store: (page, ptr) => options.ram_store.store(page, new Uint8Array(wasm_memory.buffer, ptr, 4096)),
     log_from_wasm: function(offset, len) {
       let str = read_sized_string_from_mem(wasm_memory, offset, len);
       2;
