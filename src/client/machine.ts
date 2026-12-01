@@ -155,7 +155,7 @@ function showStats(stats: Stats): void {
         ["Computing", `${Math.round(stats.busyShare * 100)} %`],
         ["Uptime", `${Math.round(stats.uptimeSeconds)} s`],
         ["Engine generation", String(stats.generation)],
-        ["Compiled modules", String(stats.jitModulesLoaded)],
+        ["Compiled modules", `${stats.jitModulesLoaded} (${(stats.jitModuleBytes / 1048576).toFixed(1)} MB)`],
         ["Modules used", String(stats.jitHits)],
         ["Modules missing", String(stats.jitMisses)],
       ],

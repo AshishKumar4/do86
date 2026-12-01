@@ -354,9 +354,13 @@ export class Machine {
 
     if (this.resume) this.execute(this.resume);
     if (this.store.unsyncedBytes >= SYNC_BYTES) {
-      // Evicted memory and disk writes: the guest waits until the storage has taken them
-      this.clock.interrupted();
+      // Evicted memory and disk writes: the guest waits until the storage has taken them. The
+      // turn itself counts for the speed of the guest: a guest that pages is that slow, and a
+      // clock that left these turns out took the speed of the others for all (500 million
+      // instructions per second measured, 29 million executed)
+      const before = performance.now();
       await this.store.sync();
+      this.clock.waited(performance.now() - before);
     }
     this.cpu.ram_writes_synced();
   }
@@ -609,6 +613,7 @@ export class Machine {
       jitModulesLoaded: this.jit.modulesLoaded,
       jitHits: this.jit.hits,
       jitMisses: this.jit.misses,
+      jitModuleBytes: this.jit.moduleBytes,
       ramPoolExtents: ram.pool_extents,
       ramFreeExtents: ram.free_extents,
       ramLoads: ram.loads,

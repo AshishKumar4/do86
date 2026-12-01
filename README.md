@@ -12,7 +12,7 @@ The emulator is [Stratum](https://github.com/AshishKumar4/stratum), my fork of
 ## What a machine has
 
 - A 32-bit x86 processor with up to 8 cores, executed one at a time.
-- Up to 3.5 GB of memory. 96 MB of it are in the Durable Object at a time. The rest is paged from
+- Up to 3.5 GB of memory. 64 MB of it are in the Durable Object at a time. The rest is paged from
   and to its SQLite database in pieces of 64 KiB.
 - A floppy, a CD-ROM, an IDE disk and a SATA disk. An image is read from where it is as the guest
   reads it: an R2 bucket, any HTTPS server with range requests, or the split images of the v86
@@ -93,7 +93,8 @@ graphical system counts as booted when its screen shows detail, not at the first
 | Haiku | Desktop in 350 s |
 | FreeBSD | Login in 246 s in a later run, not within seven minutes in this one |
 | ToaruOS | Stuck at its boot menu in this run |
-| SliTaz, Slax, antiX, Lubuntu | Still booting after seven minutes |
+| antiX 26, Lubuntu 18.04, Slax 12 | Desktop after about 30 minutes |
+| SliTaz | Still booting after seven minutes |
 
 With a snapshot, a new machine does not boot: it continues where the published one was. These
 are the times from the creation of a machine until it was there, in the same run:
@@ -107,6 +108,15 @@ are the times from the creation of a machine until it was there, in the same run
 | MINIX 3 | 10 s |
 | SerenityOS, ReactOS, Redox | 14 to 15 s |
 | Haiku | 56 s (505 MB to copy) |
+| antiX 26 | 33 s |
+| Slax 12 | 63 s |
+| Lubuntu 18.04 | 85 s |
+
+The three Linux desktops are there for this reason. A cold boot of a current desktop Linux runs
+almost only code that the JIT has not compiled before, at 30 to 70 million instructions per
+second, and takes half an hour. From a snapshot the desktop is there in about a minute, with the
+compiled code of the boot before it. It is still a slow PC: the desktop answers, a browser in it
+is a test of patience.
 
 On Linux the test also checks the serial shell, DHCP, HTTP, a TCP connection to another port, a
 save and restore with the memory intact, and a reload of the engine with compiled code: a shell
@@ -157,6 +167,8 @@ It builds Stratum and copies the result to `vendor/stratum`.
 - Cloudflare moves an engine that computes hard to another process, once, seconds after it
   starts to. The machine goes back to its last save, a few seconds old, and continues after a
   second or two. The screen stays as it is meanwhile.
+- An engine has about 200 MB of memory for everything. 64 MB of guest memory and 4 MB of
+  compiled code is what fits beside a 1280x800 screen; larger values ended as "exceeded memory".
 - The clock of a guest can be a few percent off, and it stands still while the machine is saved
   or loaded again.
 - TCP connections from outside (`nc host port`, then the name of a machine) need a Spectrum

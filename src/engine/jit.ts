@@ -5,7 +5,7 @@
 
 import { createHash } from "node:crypto";
 import type { JitModules } from "../../vendor/stratum/libv86.mjs";
-import { entryPoints, modules } from "./jit-modules.js";
+import { bytes, entryPoints, modules } from "./jit-modules.js";
 
 /** A module that the JIT generated, and what it was generated from. */
 export interface JitUnit {
@@ -22,6 +22,7 @@ const MAX_PENDING_BYTES = 8 * 1024 * 1024;
 
 export class Jit implements JitModules {
   readonly modulesLoaded = modules.size;
+  readonly moduleBytes = bytes;
   hits = 0;
   misses = 0;
 

@@ -12,8 +12,15 @@ import { z } from "zod";
 import type { JitUnit } from "../engine";
 import type { MachineSpec } from "../shared/catalog";
 
-/** The modules of a pack are compiled when an engine loads, and stay in its memory. */
+/** A pack keeps this much: the modules that ran last. */
 const MAX_PACK_BYTES = 8 * 1024 * 1024;
+/**
+ * An engine loads this much of it. Compiled modules stay in its memory and take several times
+ * their size there. Measured on staging on 2026-12-01 with Slax desktops from a snapshot, ten
+ * minutes each: with 8 MiB, three of five ended as `exceededMemory`; with 4, 3 and 2 MiB, none
+ * of four, four and three.
+ */
+const LOADED_BYTES = 4 * 1024 * 1024;
 const UPDATE_ATTEMPTS = 3;
 /**
  * Machines keep their version until they load new modules or sleep, which is minutes. A version
@@ -174,8 +181,12 @@ export function packModules(pack: Pack): Record<string, WorkerLoaderModule> {
   const modules: Record<string, WorkerLoaderModule> = {};
   const imports: string[] = [];
   const entries: string[] = [];
-  // In one order, whoever wrote the version: the loader is to get the same code for it every time
-  const units = pack.units.toSorted((a, b) => (a.hash < b.hash ? -1 : 1));
+  let bytes = 0;
+  // The ones that ran last, in one order: the loader is to get the same code for a version every time
+  const units = pack.units
+    .toSorted((a, b) => b.usedAt - a.usedAt || (a.hash < b.hash ? -1 : 1))
+    .filter((unit) => (bytes += unit.length) <= LOADED_BYTES)
+    .sort((a, b) => (a.hash < b.hash ? -1 : 1));
 
   units.forEach((unit, i) => {
     modules[`jit/${unit.hash}.wasm`] = { wasm: unit.code };
@@ -189,6 +200,7 @@ export function packModules(pack: Pack): Record<string, WorkerLoaderModule> {
       ...imports,
       `export const modules = new Map([${entries.join(",")}]);`,
       `export const entryPoints = ${JSON.stringify(entryPoints)};`,
+      `export const bytes = ${units.reduce((sum, unit) => sum + unit.length, 0)};`,
     ].join("\n"),
   };
   return modules;

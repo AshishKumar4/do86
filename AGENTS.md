@@ -35,7 +35,7 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
 - **Storage** (`src/engine/store.ts`): one table of 64 KiB blocks, two rows per block. Kinds: guest
   RAM, video memory, device state, one per drive. A checkpoint commits an epoch; rows of a later
   epoch are deleted at the next start.
-- **Guest RAM** (Stratum `src/rust/cpu/ram.rs`): 64 KiB extents, a pool of 96 MiB in wasm memory,
+- **Guest RAM** (Stratum `src/rust/cpu/ram.rs`): 64 KiB extents, a pool of 64 MiB in wasm memory,
   the rest paged through the block store. One conversion from guest physical to host addresses.
 - **JIT**: a module covers one page and its bytes depend only on the code. The engine finds
   modules of earlier runs by SHA-256 (`src/engine/jit.ts`); the supervisor keeps them per kind of
@@ -86,6 +86,14 @@ Do not assume platform behaviour. These were measured; measure again before you 
   clock leaves out a gap of more than 5 s between two calls (`STALL_MS`). A long turn is no
   stall: clipping at half a second made ReactOS lose a third of its time while it paged in. The
   clock of a guest is behind real time by the stalls it had.
+- **Turns that page count for the speed of the guest.** The clock left out every turn after
+  which the store was synced. A guest that pages syncs after almost every turn, so the speed was
+  taken from the few turns that did not page: Slax showed 500 million instructions per second
+  and executed 29 million, with turns of 70 ms. Only the wait for the storage is left out now
+  (`Clock.waited`).
+- **New code runs interpreted until the engine is loaded again.** A cold boot of a desktop Linux
+  executes new code all the time and runs at 30 to 70 million instructions per second. A machine
+  from a snapshot starts with the JIT modules of the boot before it.
 - **A frame of the screen is bounded work.** Comparing and packing a whole 1024x768 screen takes
   tens of milliseconds in which the guest does not execute, and the engine cannot measure
   them: they count as the guest's time, the measured speed falls, and turns shrink. A frame
@@ -106,11 +114,18 @@ Do not assume platform behaviour. These were measured; measure again before you 
 - **Storage writes need syncs.** About 10 MB of SQLite writes without `storage.sync()` reset the
   object. Every writer syncs after 1 MiB (`SYNC_BYTES`).
 - **A facet holds about 224 MB** of wasm or JS buffers in an empty probe, and dies before 256 MB.
-  A machine with a 128 MiB pool and a 1920x1080 screen ended as `exceededMemory`, again after every
-  restore, and so did Haiku with 96 MiB, on the engine of 2026-11-30. On 2026-12-01 Slax (512 MB,
-  16 MB of video memory) ran for 13 minutes with a pool of 96 MiB, ended as `exceededMemory` with
-  128 MiB, and with 160 MiB wasm memory did not grow ("Invalid typed array length"). The pool is
-  96 MiB.
+  An engine cannot read how much it uses. What was measured on 2026-12-01, each on machines
+  with 512 MB of guest memory:
+  - Pool 128 MiB: `exceededMemory` within a minute. 160 MiB: wasm memory does not grow.
+  - Pool 96 MiB: FreeBSD ended as `exceededMemory` after two minutes, antiX and Lubuntu after
+    twenty. The pool is 64 MiB.
+  - Compiled JIT modules are the other large part. With 8 MiB of them loaded, three of five Slax
+    desktops from a snapshot ended as `exceededMemory` within ten minutes, up to six times each.
+    With 4, 3 and 2 MiB none of four, four and three did; nor a Lubuntu and a SerenityOS with
+    4 MiB, nor three antiX with 8. An engine loads the 4 MiB that ran last (`LOADED_BYTES` in
+    `src/worker/jit-pack.ts`); the page shows the size under Stats.
+  A larger pool needs fewer modules, and the reverse. Both were chosen by these failures, not
+  by a budget.
 - **Another facet is not a faster place for RAM than SQLite.** An engine reaches a sibling facet
   only through the object that owns both: 7 ms per 64 KiB extent, 1.5 ms when many are asked for at
   once. A SQLite read of an extent in the engine takes 0.05 to 0.3 ms and is synchronous; a write
@@ -159,7 +174,10 @@ Do not assume platform behaviour. These were measured; measure again before you 
 ## Known issues (2026-12-01)
 
 - 19 of 25 catalog systems boot within seven minutes (table in README.md). Not FreeBSD, ToaruOS,
-  SliTaz, Slax, antiX, Lubuntu.
+  SliTaz. Slax, antiX and Lubuntu reach their desktops after about 30 minutes; from their
+  snapshots in 33 to 85 s. A snapshot is published with `--publish` of `scripts/e2e.ts` or
+  `POST /api/machines/<id>/publish`, and it belongs to one build of the emulator: after a change
+  of Stratum or of a BIOS, all of them have to be published again.
 - **A machine is reset once when it begins to work hard** (see Platform facts), and it goes back
   to its last save, at most a few seconds old. Measured on 2026-12-01 with 8 cold boots of
   OpenBSD for 180 s: 7 resets. Six machines had one at 32 to 42 s, one had one at 72 s after it

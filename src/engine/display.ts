@@ -117,55 +117,68 @@ export class Display implements ScreenAdapter {
 
   /** Compare the pending rows with what the browsers have and take what differs, up to a frame's worth. */
   private takePending(): void {
-    // Several layers are a small planar screen: it goes out whole
-    const limit = this.layers.length === 1 ? FRAME_PIXELS_MAX * 3 : Infinity;
-
-    for (const layer of this.layers) {
-      // Its memory was replaced when the memory of the emulator grew: the device draws again
-      if (layer.image_data.data.length === 0) continue;
-      const source = new Uint32Array(
-        layer.image_data.data.buffer,
-        layer.image_data.data.byteOffset,
-        layer.image_data.data.byteLength >> 2,
-      );
-      const stride = layer.image_data.width;
-      const rows = this.visibleRows(layer);
-      const left = Math.max(0, -layer.screen_x, -layer.buffer_x);
-      const width = Math.min(layer.buffer_width, this.width - layer.screen_x, stride - layer.buffer_x);
-      const top = Math.max(rows.top, this.pendingTop - layer.screen_y);
-      const height = Math.min(rows.height, this.pendingBottom - layer.screen_y);
-
-      for (let bandY = top; bandY < height; bandY += TILE_HEIGHT) {
-        const bandHeight = Math.min(TILE_HEIGHT, height - bandY);
-        const sourceAt = (layer.buffer_y + bandY) * stride + layer.buffer_x;
-        const y = layer.screen_y + bandY;
-        // Tiles that changed and lie next to each other go out as one rect
-        let runStart = -1;
-        const endRun = (end: number) => {
-          if (runStart < 0) return;
-          const rect = { x: layer.screen_x + runStart, y, width: end - runStart, height: bandHeight };
-          this.take(source, sourceAt + runStart, stride, rect);
-          runStart = -1;
-        };
-
-        for (let tileX = left; tileX < width; tileX += TILE_WIDTH) {
-          const tileWidth = Math.min(TILE_WIDTH, width - tileX);
-          if (this.tileDiffers(source, sourceAt + tileX, stride, y * this.width + layer.screen_x + tileX, tileWidth, bandHeight)) {
-            if (runStart < 0) runStart = tileX;
-          } else {
-            endRun(tileX);
-          }
-        }
-        endRun(width);
-
-        if (this.pixelBytes >= limit) {
-          this.pendingTop = y + bandHeight;
-          return;
-        }
+    const [only] = this.layers;
+    if (!only) return;
+    if (this.layers.length === 1) {
+      // One layer is a window into a picture of the whole screen, of which the device redraws
+      // parts: the rows that are still pending can lie outside the window of its last update
+      const next = this.takeRows(only, this.pendingTop - only.screen_y, this.pendingBottom - only.screen_y, FRAME_PIXELS_MAX * 3);
+      if (next !== null) {
+        this.pendingTop = next;
+        return;
+      }
+    } else {
+      // Several layers are a small planar screen: it goes out whole
+      for (const layer of this.layers) {
+        const rows = this.visibleRows(layer);
+        this.takeRows(layer, rows.top, rows.height, Infinity);
       }
     }
     this.pendingTop = 0;
     this.pendingBottom = 0;
+  }
+
+  /**
+   * Take what differs in the rows `top` to `bottom` of a layer, counted from its first row,
+   * until `limit` bytes of pixels are taken. Returns the row of the screen to go on from, or
+   * null if it got to the end.
+   */
+  private takeRows(layer: ScreenLayer, top: number, bottom: number, limit: number): number | null {
+    // Its memory was replaced when the memory of the emulator grew: the device draws again
+    if (layer.image_data.data.length === 0) return null;
+    const source = new Uint32Array(layer.image_data.data.buffer, layer.image_data.data.byteOffset, layer.image_data.data.byteLength >> 2);
+    const stride = layer.image_data.width;
+    const left = Math.max(0, -layer.screen_x, -layer.buffer_x);
+    const width = Math.min(layer.buffer_width, this.width - layer.screen_x, stride - layer.buffer_x);
+    const first = Math.max(top, -layer.screen_y, -layer.buffer_y);
+    const end = Math.min(bottom, this.height - layer.screen_y, layer.image_data.height - layer.buffer_y);
+
+    for (let bandY = first; bandY < end; bandY += TILE_HEIGHT) {
+      const bandHeight = Math.min(TILE_HEIGHT, end - bandY);
+      const sourceAt = (layer.buffer_y + bandY) * stride + layer.buffer_x;
+      const y = layer.screen_y + bandY;
+      // Tiles that changed and lie next to each other go out as one rect
+      let runStart = -1;
+      const endRun = (runEnd: number) => {
+        if (runStart < 0) return;
+        const rect = { x: layer.screen_x + runStart, y, width: runEnd - runStart, height: bandHeight };
+        this.take(source, sourceAt + runStart, stride, rect);
+        runStart = -1;
+      };
+
+      for (let tileX = left; tileX < width; tileX += TILE_WIDTH) {
+        const tileWidth = Math.min(TILE_WIDTH, width - tileX);
+        if (this.tileDiffers(source, sourceAt + tileX, stride, y * this.width + layer.screen_x + tileX, tileWidth, bandHeight)) {
+          if (runStart < 0) runStart = tileX;
+        } else {
+          endRun(tileX);
+        }
+      }
+      endRun(width);
+
+      if (this.pixelBytes >= limit && bandY + bandHeight < end) return y + bandHeight;
+    }
+    return null;
   }
 
   private tileDiffers(
@@ -198,11 +211,15 @@ export class Display implements ScreenAdapter {
   }
 
   set_mode(graphical: boolean): void {
+    // The device says its mode again whenever the guest enables the display, and draws nothing
+    // again for it: what the browsers have stays right
+    if (graphical === this.graphical) return;
     this.graphical = graphical;
     // The browsers showed the other mode, so they have nothing of this one
     this.textChanged = true;
     this.shown.fill(0);
-    this.layers = [];
+    this.pendingTop = 0;
+    this.pendingBottom = this.height;
   }
 
   set_size_graphical(width: number, height: number): void {
@@ -213,7 +230,10 @@ export class Display implements ScreenAdapter {
     // No pixel of the device is 0 (alpha is always set), so everything counts as changed
     this.shown = new Uint32Array(this.width * this.height);
     this.pixels = new Uint8Array(this.width * this.height * 3);
+    // The device has a new picture, of which it has drawn nothing yet
     this.layers = [];
+    this.pendingTop = 0;
+    this.pendingBottom = this.height;
   }
 
   set_size_text(columns: number, rows: number): void {

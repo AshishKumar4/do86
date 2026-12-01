@@ -36,6 +36,8 @@ const ZERO_STATS = {
   // fields that it knows and ignores the rest
   /** The share of the time that the engine computes, 0 to 1. The rest it waits. */
   busyShare: 0,
+  /** The size of the loaded JIT modules as WebAssembly. */
+  jitModuleBytes: 0,
 };
 
 export type Stats = typeof ZERO_STATS;

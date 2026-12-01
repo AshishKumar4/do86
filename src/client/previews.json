@@ -224,12 +224,15 @@
   "bootSeconds": null
  },
  "slax": {
-  "bootSeconds": null
+  "bootSeconds": 63,
+  "picture": true
  },
  "lubuntu": {
-  "bootSeconds": null
+  "bootSeconds": 85,
+  "picture": true
  },
  "antix": {
-  "bootSeconds": null
+  "bootSeconds": 33,
+  "picture": true
  }
 }
