@@ -69,8 +69,9 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
   with the `work` and `boot` of the stored ones from the same page and entry points, and a
   module that four reports in a row passed over for one from the same source is left out of
   what a booting machine loads until a machine runs or misses it again (`source` in
-  `jit-pack.ts`). Nothing is deleted or devalued for it: a page that is mapped twice can have
-  two modules from one source.
+  `jit-pack.ts`). A page that is mapped twice can have two modules from one
+  source, so nothing is devalued for it. A pack keeps passed-over modules after the others; one
+  that it dropped and that is missed again begins with the worth of its siblings.
 - **Snapshots** (`src/engine/snapshot.ts`): the checkpoint of a booted machine in R2. A new machine
   of the same catalog system (`Stored.os`) with no checkpoint of its own copies it and continues
   from there. Each publication is a revision of its own; the manifest names the current one.

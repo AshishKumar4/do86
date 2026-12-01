@@ -224,7 +224,10 @@ function chosen<Unit extends IndexEntry>(units: Unit[], forBoot: Unit[], bootByt
 
 /**
  * What a pack keeps. Of the modules that are worth something to a boot it keeps twice what a
- * booting machine loads, the passed-over ones last: one that is needed again has its worth still.
+ * booting machine loads, the passed-over ones last. That is the policy of a cache: modules of
+ * a build that generated other code do not stay for ever, and a module of another mapping can
+ * be dropped while the boot share is full. One that is missed again comes back with the worth
+ * of its siblings, not with its own.
  */
 function retained<Unit extends IndexEntry>(units: Unit[]): Unit[] {
   const forBoot = units
