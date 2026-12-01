@@ -112,8 +112,6 @@ export class MachineDO extends DurableObject<Env> {
   private restarting = false;
   /** Counts the slices that were begun or ended from outside: only the last one runs the machine. */
   private clockRun = 0;
-  /** `tend` is at work in the slice that runs. */
-  private tending = false;
   /** When the screen was last sent to the browsers, and how long to wait until the next time. */
   private shownAt = 0;
   private showEveryMs = FRAME_MS;
@@ -220,10 +218,8 @@ export class MachineDO extends DurableObject<Env> {
   publish(): Promise<SnapshotManifest> {
     return this.exclusive(async () => {
       const stored = this.machine;
-      if (stored.os === null) throw new Error("Only a machine of the catalog has a snapshot");
-      // A machine that was just loaded again continues from its last save first
-      await this.loadedEngine(stored);
-      await this.start();
+      // Not one that would have to be started for it: what it then showed would be its boot
+      if (stored.os === null || !this.running) throw new Error("Only a running machine of the catalog has a snapshot");
       await this.collectJit(stored);
       const manifest = await this.engine(stored).publish(stored.os);
       if (!manifest) throw new Error("The machine does not run");
@@ -253,7 +249,7 @@ export class MachineDO extends DurableObject<Env> {
       const until = Math.min(now + sliceMs, saveDue > now ? saveDue : now + this.saveEveryMs);
       // The machine runs while this object looks after it: a save copies most of the memory
       // while the guest executes
-      this.tending = true;
+      let tending = true;
       const tended = this.exclusive(() => this.tend(stored))
         .catch((error: Error) => {
           // The slice ends here: the next one goes on
@@ -261,10 +257,10 @@ export class MachineDO extends DurableObject<Env> {
           throw error;
         })
         .finally(() => {
-          this.tending = false;
+          tending = false;
         });
       // Both end before this invocation goes on, also when one of them fails
-      const [ran, cared] = await Promise.allSettled([this.run(until), tended]);
+      const [ran, cared] = await Promise.allSettled([this.run(until, () => tending), tended]);
       if (ran.status === "rejected") throw ran.reason;
       if (cared.status === "rejected") throw cared.reason;
       if (this.running && !this.restarting) await this.ctx.storage.setAlarm(Date.now());
@@ -456,19 +452,19 @@ export class MachineDO extends DurableObject<Env> {
   }
 
   /**
-   * Run the machine until `until`: the guest executes one turn in each call into the engine,
+   * Run the machine until `until` and for as long as it is `tending`: the guest executes one turn in each call into the engine,
    * and this object waits for it. The engine has no clock that moves while it computes; after
    * each call the clock of this object shows the time that has really passed, and the next call
    * tells the engine. A machine that is not called stands still.
    */
-  private async run(until: number): Promise<void> {
+  private async run(until: number, tending: () => boolean): Promise<void> {
     const stored = this.stored;
     if (!stored) return;
     const run = ++this.clockRun;
     const engine = this.engine(stored);
     try {
       // Also while the machine is looked after: a guest that stands still meanwhile loses time
-      while (this.clockRun === run && (Date.now() < until || this.tending)) {
+      while (this.clockRun === run && (Date.now() < until || tending())) {
         const asked = Date.now();
         await engine.tick(asked);
         // The engine answers and is called again without the platform looking at anything else:

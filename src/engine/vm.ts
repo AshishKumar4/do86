@@ -327,7 +327,8 @@ export class Machine {
 
   /** The engine does something else than run the guest from the real time `realNow` until the next turn. */
   pause(realNow: number): void {
-    if (this.stands()) return;
+    // Not into a turn that sleeps: its sleep is counted when it ends
+    if (this.turning || this.stands()) return;
     this.clock.sync(realNow);
     this.clock.interrupted();
   }
@@ -346,8 +347,8 @@ export class Machine {
     if (idleMs > 0) {
       const before = performance.now();
       await this.sleep(Math.min(Math.max(Math.ceil(idleMs), IDLE_MS_MIN), IDLE_MS_MAX));
-      this.clock.waited(performance.now() - before);
       if (this.stands()) return;
+      this.clock.waited(performance.now() - before);
     }
 
     if (this.resume) this.execute(this.resume);

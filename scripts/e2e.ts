@@ -415,6 +415,7 @@ async function test(os: string): Promise<Result> {
     const expected = BOOTED[os] ?? {};
     const startedAt = Date.now();
     let keyAt = 0;
+    let askedAt = 0;
     let watchedAt = Date.now();
     const booted = await viewer.until(() => {
       if (options.watch && Date.now() - watchedAt > 30_000) {
@@ -431,9 +432,13 @@ async function test(os: string): Promise<Result> {
         viewer.send({ type: "key", down: true, scancode: key.scancode });
         viewer.send({ type: "key", down: false, scancode: key.scancode });
       }
-      // The serial port of a machine that continued from a snapshot says nothing until it is asked
+      // The serial port of a machine that continued from a snapshot says nothing until it is
+      // asked: a new line makes its shell or its login print the prompt again
       const continued = viewer.statuses.some((status) => status.includes("copying its snapshot"));
-      if (continued && expected.serial) return viewer.state === "running" && viewer.stats !== null;
+      if (continued && expected.serial && viewer.state === "running" && Date.now() - askedAt > 5000) {
+        askedAt = Date.now();
+        viewer.send({ type: "serial", data: new TextEncoder().encode("\n") });
+      }
       return showsBooted(viewer, expected);
     }, bootSeconds);
     if (booted) {

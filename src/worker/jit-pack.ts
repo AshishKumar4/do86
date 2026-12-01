@@ -148,15 +148,14 @@ export async function updatePack(bucket: R2Bucket, key: string, added: JitUnit[]
       .sort((a, b) => b.usedAt - a.usedAt)
       .filter((unit) => (bytes += unit.length) <= MAX_PACK_BYTES);
 
-    // The same modules are the same version, whoever makes it first
-    const version = (await sha256(kept.map((unit) => unit.hash).sort().join())).slice(0, 32);
-    await bucket.put(versionKey(key, version), encode(kept), { onlyIf: new Headers({ "If-None-Match": "*" }) });
+    // A version of its own each time, also for the same modules: nobody else names it, so it
+    // can go when this update loses, and when it is old
+    const version = crypto.randomUUID();
+    await bucket.put(versionKey(key, version), encode(kept));
 
     // The version before stays for the machines that run with it, from now for VERSION_KEPT_MS
     const at = Date.now();
-    const before = [...(head?.superseded ?? []), ...(head && head.version !== NO_PACK ? [{ version: head.version, at }] : [])].filter(
-      (old) => old.version !== version,
-    );
+    const before = [...(head?.superseded ?? []), ...(head && head.version !== NO_PACK ? [{ version: head.version, at }] : [])];
     const superseded = before.filter((old) => at - old.at < VERSION_KEPT_MS);
     const pointer: Newest = { version, superseded };
     const onlyIf = head ? { etagMatches: head.etag } : new Headers({ "If-None-Match": "*" });
@@ -165,6 +164,7 @@ export async function updatePack(bucket: R2Bucket, key: string, added: JitUnit[]
       if (gone.length > 0) await bucket.delete(gone.map((old) => versionKey(key, old.version)));
       return version;
     }
+    await bucket.delete(versionKey(key, version));
   }
   throw new Error(`The pack ${key} changed ${UPDATE_ATTEMPTS} times while it was updated`);
 }
