@@ -147,7 +147,8 @@ It builds Stratum and copies the result to `vendor/stratum`.
 - Cloudflare moves an engine that computes hard to another process, once, seconds after it
   starts to. The machine goes back to its last save, a few seconds old, and continues after a
   second or two. The screen stays as it is meanwhile.
-- The clock of a guest can be a few percent off.
+- The clock of a guest can be a few percent off, and it stands still while the machine is saved
+  or loaded again.
 - TCP connections from outside (`nc host port`, then the name of a machine) need a Spectrum
   application that points at the Worker. Without one, the code for it is there and nothing
   reaches it.

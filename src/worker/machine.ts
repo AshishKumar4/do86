@@ -112,6 +112,8 @@ export class MachineDO extends DurableObject<Env> {
   private restarting = false;
   /** Counts the slices that were begun or ended from outside: only the last one runs the machine. */
   private clockRun = 0;
+  /** `tend` is at work in the slice that runs. */
+  private tending = false;
   /** When the screen was last sent to the browsers, and how long to wait until the next time. */
   private shownAt = 0;
   private showEveryMs = FRAME_MS;
@@ -251,11 +253,16 @@ export class MachineDO extends DurableObject<Env> {
       const until = Math.min(now + sliceMs, saveDue > now ? saveDue : now + this.saveEveryMs);
       // The machine runs while this object looks after it: a save copies most of the memory
       // while the guest executes
-      const tended = this.exclusive(() => this.tend(stored)).catch((error: Error) => {
-        // The slice ends here: the next one goes on
-        this.clockRun++;
-        throw error;
-      });
+      this.tending = true;
+      const tended = this.exclusive(() => this.tend(stored))
+        .catch((error: Error) => {
+          // The slice ends here: the next one goes on
+          this.clockRun++;
+          throw error;
+        })
+        .finally(() => {
+          this.tending = false;
+        });
       // Both end before this invocation goes on, also when one of them fails
       const [ran, cared] = await Promise.allSettled([this.run(until), tended]);
       if (ran.status === "rejected") throw ran.reason;
@@ -460,7 +467,8 @@ export class MachineDO extends DurableObject<Env> {
     const run = ++this.clockRun;
     const engine = this.engine(stored);
     try {
-      while (this.clockRun === run && Date.now() < until) {
+      // Also while the machine is looked after: a guest that stands still meanwhile loses time
+      while (this.clockRun === run && (Date.now() < until || this.tending)) {
         const asked = Date.now();
         await engine.tick(asked);
         // The engine answers and is called again without the platform looking at anything else:

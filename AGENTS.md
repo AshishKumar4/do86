@@ -75,6 +75,12 @@ Do not assume platform behaviour. These were measured; measure again before you 
   without the platform looking at anything else: no screen, no stats, no answer to `report()`
   for as long as the guest executed. One `await scheduler.wait(0)` per call lets the rest
   through (`MachineDO.run`).
+- **A guest does not see a stall.** The clock of the machine followed real time also across the
+  seconds in which the machine stood still (a save, a publication, a slice that waited for
+  `tend`). Lubuntu's kernel reported "soft lockup - CPU#0 stuck for 23s" three times in its first
+  90 s and gave up on its boot medium. Now `run` goes on while `tend` works, a machine that
+  stands still is told no time, and the clock leaves out what a call took beyond half a second
+  (`STALL_MS`). The clock of a guest is behind real time by the stalls it had.
 - **The screen is not sent in a turn.** Comparing and packing a 1024x768 screen takes
   milliseconds. Inside the turn it counted as the guest executing: the measured speed fell to the
   lowest bound (the page showed "1 MIPS"), turns shrank to their minimum, and a Linux that

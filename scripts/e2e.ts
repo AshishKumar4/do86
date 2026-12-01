@@ -431,6 +431,9 @@ async function test(os: string): Promise<Result> {
         viewer.send({ type: "key", down: true, scancode: key.scancode });
         viewer.send({ type: "key", down: false, scancode: key.scancode });
       }
+      // The serial port of a machine that continued from a snapshot says nothing until it is asked
+      const continued = viewer.statuses.some((status) => status.includes("copying its snapshot"));
+      if (continued && expected.serial) return viewer.state === "running" && viewer.stats !== null;
       return showsBooted(viewer, expected);
     }, bootSeconds);
     if (booted) {

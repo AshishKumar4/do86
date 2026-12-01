@@ -18,8 +18,9 @@ import v86Wasm from "./v86.wasm";
 
 /**
  * Guest RAM that stays in the memory of the isolate. The rest of it is paged from the store.
- * Measured on staging on 2026-12-01 with Slax (512 MB, 16 MB of video memory): 96 MiB ran for
- * 13 minutes, 128 MiB ended as `exceededMemory`, and wasm memory did not grow to hold 160 MiB.
+ * Measured on staging on 2026-12-01: with 96 MiB, FreeBSD ended as `exceededMemory` after two
+ * minutes, antiX and Lubuntu after twenty; 128 MiB failed within a minute, and wasm memory did
+ * not grow to hold 160 MiB. 80 MiB ran for five minutes on seven machines, which proves little.
  */
 const RAM_POOL_BYTES = 64 * 1024 * 1024;
 
@@ -183,7 +184,7 @@ export class Machine {
       bios: { buffer: seabios },
       vga_bios: { buffer: vgabios },
       memory_size: spec.memoryMb * 1024 * 1024,
-      memory_pool_size: Number(/#pool(\d+)/.exec(spec.name)?.[1] ?? RAM_POOL_BYTES / 1048576) * 1048576, // PROBE
+      memory_pool_size: RAM_POOL_BYTES,
       vga_memory_size: spec.videoMemoryMb * 1024 * 1024,
       cpu_count: spec.cpus,
       acpi: spec.acpi,
@@ -326,25 +327,27 @@ export class Machine {
 
   /** The engine does something else than run the guest from the real time `realNow` until the next turn. */
   pause(realNow: number): void {
+    if (this.stands()) return;
     this.clock.sync(realNow);
     this.clock.interrupted();
   }
 
+  /** The guest does not execute: the machine is saved, has stopped, or the guest switched itself off. */
+  private stands(): boolean {
+    return this.state !== "running" || !this.resume || this.poweringOff;
+  }
+
   private async takeTurn(realNow: number): Promise<void> {
+    // A machine that stands still keeps no time (see STALL_MS of the clock)
+    if (this.stands()) return scheduler.wait(STANDING_MS);
     this.clock.sync(realNow);
-    const stands = () => this.state !== "running" || !this.resume || this.poweringOff;
-    if (stands()) {
-      // The time that passes says nothing about the guest
-      this.clock.interrupted();
-      return scheduler.wait(STANDING_MS);
-    }
 
     const idleMs = this.idleUntil - this.clock.now();
     if (idleMs > 0) {
       const before = performance.now();
       await this.sleep(Math.min(Math.max(Math.ceil(idleMs), IDLE_MS_MIN), IDLE_MS_MAX));
       this.clock.waited(performance.now() - before);
-      if (stands()) return;
+      if (this.stands()) return;
     }
 
     if (this.resume) this.execute(this.resume);

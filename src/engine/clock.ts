@@ -25,6 +25,12 @@ const TURN_WORK_MIN = 2_000;
 const TURN_WORK_MAX = 2_000_000;
 /** The clock is never behind the real time that it was last told, and never further ahead than this. */
 const MAX_AHEAD_MS = 90;
+/**
+ * A machine that stood still for longer than this does not see the time that passed: it was
+ * saved, loaded again, or not called. A guest takes such a step of its clock for a hang of its
+ * own (a Linux kernel reported soft lockups of 23 s and gave up on its boot medium).
+ */
+const STALL_MS = 500;
 
 /** The clock of the cpu for one run of it (see clock_begin in Stratum). */
 export interface CpuClock {
@@ -109,14 +115,19 @@ export class Clock {
   sync(realNow: number): void {
     this.ticks++;
     this.origin ??= realNow - this.virtual;
-    const real = realNow - this.origin;
+    let real = realNow - this.origin;
 
     // The time that is told has steps, and several turns fit into one: a window lasts until
     // the time has moved
-    const elapsed = real - this.real;
-    if (elapsed <= 0) return;
+    const passed = real - this.real;
+    if (passed <= 0) return;
+    // What is more than a turn and the sleep of the guest is a stall: the clock leaves it out
+    const stalledMs = Math.max(0, passed - this.waitedMs - STALL_MS);
+    this.origin += stalledMs;
+    const elapsed = passed - stalledMs;
+    real -= stalledMs;
 
-    if (!this.windowInterrupted) {
+    if (!this.windowInterrupted && stalledMs === 0) {
       // What the engine did not wait, it computed
       const busy = Math.max(0, elapsed - this.waitedMs);
       this.busyShare += (busy / elapsed - this.busyShare) / 8;
