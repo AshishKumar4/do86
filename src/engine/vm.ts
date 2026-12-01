@@ -313,24 +313,17 @@ export class Machine {
   }
 
   /**
-   * One turn of the guest, at the real time `realNow` (see Clock). The machine executes only in
+   * One turn of the guest, at the real time `realNow`. Since the turn before, the engine spent
+   * `elsewhereMs` on other work than the guest (see Clock). The machine executes only in
    * these calls: the object that owns it waits for each, so the guest never runs unattended, and
    * between two calls the engine is free for the browser, the network and its timers. A guest
    * that has nothing to do sleeps in the call until a device wakes it.
    */
-  turn(realNow: number): Promise<void> {
-    this.turning ??= this.takeTurn(realNow).finally(() => {
+  turn(realNow: number, elsewhereMs: number): Promise<void> {
+    this.turning ??= this.takeTurn(realNow, elsewhereMs).finally(() => {
       this.turning = null;
     });
     return this.turning;
-  }
-
-  /** The engine does something else than run the guest from the real time `realNow` until the next turn. */
-  pause(realNow: number): void {
-    // Not into a turn that sleeps: its sleep is counted when it ends
-    if (this.turning || this.stands()) return;
-    this.clock.sync(realNow);
-    this.clock.interrupted();
   }
 
   /** The guest does not execute: the machine is saved, has stopped, or the guest switched itself off. */
@@ -338,9 +331,10 @@ export class Machine {
     return this.state !== "running" || !this.resume || this.poweringOff;
   }
 
-  private async takeTurn(realNow: number): Promise<void> {
+  private async takeTurn(realNow: number, elsewhereMs: number): Promise<void> {
     // A machine that stands still keeps no time (see STALL_MS of the clock)
     if (this.stands()) return scheduler.wait(STANDING_MS);
+    this.clock.waited(elsewhereMs);
     this.clock.sync(realNow);
 
     const idleMs = this.idleUntil - this.clock.now();

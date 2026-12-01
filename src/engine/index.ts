@@ -102,23 +102,23 @@ export class Engine extends DurableObject<Env> {
   }
 
   /**
-   * One turn of the guest (Machine.turn). `realNow` is the real time, which an engine cannot
-   * read for itself (see Clock). The object that owns the machine calls this again and again.
+   * One turn of the guest (Machine.turn). `realNow` is the real time and `elsewhereMs` how long
+   * the engine was busy with other calls since the last turn: an engine cannot read a clock for
+   * itself (see Clock). The object that owns the machine calls this again and again.
    */
-  tick(realNow: number): Promise<void> {
-    return this.machine?.turn(realNow) ?? scheduler.wait(STANDING_MS);
+  tick(realNow: number, elsewhereMs: number): Promise<void> {
+    return this.machine?.turn(realNow, elsewhereMs) ?? scheduler.wait(STANDING_MS);
   }
 
   /**
-   * Send the browsers what changed on the screen, at the real time `realNow`. Returns false if
-   * nobody watches. Comparing and packing a screen takes milliseconds in which the guest does
-   * not execute: the object that owns the machine calls this between two turns and as often as
-   * it can afford (MachineDO.run), and the clock does not count it as the guest's time.
+   * Send the browsers what changed on the screen. Returns false if nobody watches. Comparing
+   * and packing a screen takes milliseconds in which the guest does not execute: the object
+   * that owns the machine calls this between two turns, as often as it can afford, and tells
+   * the next turn how long it took (MachineDO.run).
    */
-  show(realNow: number): boolean {
+  show(): boolean {
     const machine = this.machine;
     if (!machine || this.viewers.size === 0) return false;
-    machine.pause(realNow);
     const update = machine.display.capture();
     if (update) {
       const encoded = encodeServerMessage(update);

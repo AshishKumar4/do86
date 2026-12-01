@@ -40,7 +40,7 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
 - **JIT**: a module covers one page and its bytes depend only on the code. The engine finds
   modules of earlier runs by SHA-256 (`src/engine/jit.ts`); the supervisor keeps them per kind of
   machine in R2 (`src/worker/jit-pack.ts`) and reloads the engine with them (`generation`). A
-  pack has versions that do not change, named by their content, and a pointer to the newest.
+  pack has versions that do not change, one per update, and a pointer to the newest.
   The bucket keeps a version for a day after another became the newest.
 - **Snapshots** (`src/engine/snapshot.ts`): the checkpoint of a booted machine in R2. A new machine
   of the same catalog system (`Stored.os`) with no checkpoint of its own copies it and continues
@@ -63,10 +63,13 @@ Do not assume platform behaviour. These were measured; measure again before you 
   A timer advances them by its own delay, an I/O wait by the wait: with one `setTimeout(1)` per
   five turns, `performance.now()` moved exactly 1 ms per timer, whatever the turns took. An
   engine cannot measure how long it computed. The supervisor's `Date.now()` is true right after
-  an awaited timer or I/O, in steps of a millisecond; right after the answer of a call into
-  its facet it still shows the time of the call. So the supervisor awaits a timer after each
-  call and tells the engine the time with the next, and the clock measures the speed of the
-  guest over windows that last until the told time has moved (`src/engine/clock.ts`). A clock
+  an awaited timer or I/O, in steps; right after the answer of a call into its facet it still
+  shows the time of the call, and several calls in a row can see no time pass. So the
+  supervisor awaits a timer after each call and tells the engine the time with the next, and
+  the clock measures the speed of the guest over windows that last until the told time has
+  moved (`src/engine/clock.ts`). A single difference of two readings says little; sums over
+  many are right. Marking a window as "not the guest" before the time had moved threw away the
+  windows that held the work: the rate jumped between 1 and 500 million instructions per second. A clock
   that took the duration of a call from `Date.now()` before and after it measured nothing: the
   rate jumped between its bounds. An earlier clock that measured inside the engine took turns
   of 0.4 ms for a guest in a tight loop, 2400 of them per second.
@@ -85,8 +88,8 @@ Do not assume platform behaviour. These were measured; measure again before you 
   milliseconds. Inside the turn it counted as the guest executing: the measured speed fell to the
   lowest bound (the page showed "1 MIPS"), turns shrank to their minimum, and a Linux that
   animated its boot screen crawled. The supervisor calls `engine.show` between turns, at most 30
-  times a second and for at most a fifth of the time (`MachineDO.run`), and the clock leaves it
-  out (`Machine.pause`).
+  times a second and for at most a fifth of the time, and tells the next turn how long that
+  took (`MachineDO.run`, `elsewhereMs`).
 - **The time of the guest is computed in the cpu.** A guest that reads a timer in a loop (RDTSC,
   the APIC timer: every delay loop of a kernel) made tens of millions of calls per second from
   WebAssembly into JavaScript for the time. During a turn the clock is in Stratum
