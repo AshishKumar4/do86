@@ -50,8 +50,12 @@ const CHECKPOINT_SHARE = 0.1;
 const UNATTENDED_MS = 60_000;
 /** The engine is loaded again when the JIT has generated this many modules that it could not run. */
 const OPTIMIZE_MIN_UNITS = 24;
-/** Each generation of the engine runs longer before the next: 30 s, 1 min, 2 min, up to 10 min. */
-const optimizeAfterMs = (generation: number) => Math.min(30_000 * 2 ** generation, 600_000);
+/**
+ * Each generation of the engine runs longer before the next: 1 min, 3 min, 9 min, then 15 min.
+ * Loading new modules stops the machine for a second or two, and the platform resets the object
+ * once more some seconds after, because the engine is a new isolate then.
+ */
+const optimizeAfterMs = (generation: number) => Math.min(60_000 * 3 ** generation, 900_000);
 /**
  * Loading the engine again stops the machine for a second or two. It waits for a moment in
  * which nobody has typed or moved the mouse for this long, looks for one this often, and stops
