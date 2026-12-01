@@ -87,8 +87,10 @@ async function sha256(data: Uint8Array | string): Promise<string> {
 
 /**
  * Machines that boot the same images run the same code. A pack outlives the build of the
- * emulator: a module is used only where the JIT generates its very bytes again, and a build
- * that generates other code leaves the old modules unused until they have faded.
+ * emulator: a module is used only where the JIT generates its very bytes again. That it does
+ * from build to build is a property of Stratum (everything that generated code refers to has a
+ * fixed address, see global_pointers.rs). When a build does generate other code, its modules
+ * replace the old ones as machines report them (see `source`).
  */
 export async function packKey(spec: MachineSpec): Promise<string> {
   const media = [spec.floppy, spec.cdrom, spec.disk, spec.sata, spec.kernel];
@@ -173,6 +175,11 @@ export async function readPack(bucket: R2Bucket, key: string, version: string, l
  */
 const UNNEEDED = 0.5;
 
+/** What a module was generated from: the page (its key) and the entry points into it. */
+function source(unit: Pick<IndexEntry, "keyLow" | "keyHigh" | "entryPoints">): string {
+  return `${unit.keyHigh}:${unit.keyLow}:${unit.entryPoints.join()}`;
+}
+
 /** The modules that are worth most for their size come first. The order is the same for everyone. */
 function byWorth(a: IndexEntry, b: IndexEntry): number {
   return b.work / b.length - a.work / a.length || (a.hash < b.hash ? -1 : 1);
@@ -213,19 +220,27 @@ export async function updatePack(bucket: R2Bucket, key: string, report: JitRepor
     const head = await readNewest(bucket, key);
     const pack = (await readPack(bucket, key, head?.version ?? NO_PACK, later)) ?? { units: [] };
     const byHash = new Map(pack.units.map((unit) => [unit.hash, unit]));
+    const bySource = new Map(pack.units.map((unit) => [source(unit), unit]));
 
     for (const { unit, hash } of hashed) {
       if (byHash.has(hash)) continue;
-      byHash.set(hash, {
+      // The emulator generates one module from a page and its entry points. Another module
+      // from the same is of a build that generated other code, and matches nothing any more:
+      // the new one takes its place and what it was worth
+      const stale = bySource.get(source(unit));
+      if (stale) byHash.delete(stale.hash);
+      const fresh = {
         hash,
         keyLow: unit.keyLow,
         keyHigh: unit.keyHigh,
         entryPoints: unit.entryPoints,
         length: unit.code.length,
-        work: 0,
-        boot: 0,
+        work: stale?.work ?? 0,
+        boot: stale?.boot ?? 0,
         code: unit.code,
-      });
+      };
+      byHash.set(hash, fresh);
+      bySource.set(source(fresh), fresh);
     }
     for (const unit of byHash.values()) {
       const missed = interpreted.get(unit.hash);

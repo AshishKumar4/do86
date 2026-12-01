@@ -61,15 +61,23 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
   2 of its 4 MiB from a second ranking, `boot`, that does not fade (`Phase`): a boot runs the
   same code every time and runs it once, so the first ranking forgets it. A pack is keyed by
   the media of the machine, not by the build of the emulator: a module is used only where the
-  JIT generates the same bytes again.
+  JIT generates the same bytes again. Stratum keeps that true from build to build: everything
+  that generated code refers to has a fixed address (`global_pointers.rs`). Until 2026-12-01
+  the TLB was a static, its address was in every module, and each build of Stratum made every
+  stored module useless, with no sign of it except cold boots that ran interpreted (0 hits
+  with 4 MiB of modules loaded). When a build does generate other code, a new module replaces
+  the stored one from the same page and entry points and takes over its `work` and `boot`
+  (`source` in `jit-pack.ts`).
 - **Snapshots** (`src/engine/snapshot.ts`): the checkpoint of a booted machine in R2. A new machine
   of the same catalog system (`Stored.os`) with no checkpoint of its own copies it and continues
   from there. Each publication is a revision of its own; the manifest names the current one.
   `POST /api/machines/<id>/publish` with the admin token publishes; `e2e.ts --publish` does it for
   every system that boots.
-- **Two build ids** (`dist/engine/manifest.json`): `id` changes with any engine change and is in
-  the Worker Loader key. `emulator` changes only with Stratum or the BIOS files; JIT packs and
-  snapshots are keyed by it, so they survive deploys that leave the emulator alone.
+- **What survives a deploy** (`dist/engine/manifest.json`): `id` changes with any engine change
+  and is in the Worker Loader key. `snapshotFormat` is Stratum's `STATE_VERSION` and the form
+  of guest RAM in the store; snapshots are keyed by it. JIT packs are keyed by the media of the
+  machine. So snapshots and compiled code outlive every deploy and every build of Stratum
+  that does not change the saved state or the generated code.
 - **Checkpoints** write most changed memory while the machine runs and stop it only for the rest
   (`Machine.save`). Blocks count only when their epoch is committed, so the early writes are safe.
 - **Keys** reach the guest one at a time (`Machine.pressKey`): a release no sooner than 30 ms of
