@@ -24,34 +24,34 @@ const manifestSchema: z.ZodType<SnapshotManifest> = z.object({
   bytes: z.int().nonnegative(),
 });
 
-/** Where the manifest of a snapshot is. Snapshots are per build of the emulator. */
-function snapshotManifestKey(emulator: string, name: string): string {
+/** Where the manifest of a snapshot is. Snapshots are per format (see `snapshotFormat` of the engine's manifest). */
+function snapshotManifestKey(format: string, name: string): string {
   if (!SNAPSHOT_NAME.test(name)) throw new Error(`Not a snapshot name: ${name}`);
-  return `snapshots/${emulator}/${name}/manifest.json`;
+  return `snapshots/${format}/${name}/manifest.json`;
 }
 
-function snapshotPartKey(emulator: string, name: string, revision: string, index: number): string {
+function snapshotPartKey(format: string, name: string, revision: string, index: number): string {
   if (!SNAPSHOT_NAME.test(name) || !REVISION.test(revision)) throw new Error(`Not a snapshot: ${name}/${revision}`);
-  return `snapshots/${emulator}/${name}/${revision}/${index}.part`;
+  return `snapshots/${format}/${name}/${revision}/${index}.part`;
 }
 
 /** The manifest of the snapshot that was published last, or null if there is none that reads as one. */
-export async function readSnapshotManifest(bucket: R2Bucket, emulator: string, name: string): Promise<SnapshotManifest | null> {
+export async function readSnapshotManifest(bucket: R2Bucket, format: string, name: string): Promise<SnapshotManifest | null> {
   const manifest = await retried(async () => {
-    const object = await bucket.get(snapshotManifestKey(emulator, name));
+    const object = await bucket.get(snapshotManifestKey(format, name));
     return object ? manifestSchema.safeParse(await object.json().catch(() => null)) : null;
   });
   return manifest?.success ? manifest.data : null;
 }
 
-/** `emulator`: the build of the emulator that this binding is for. */
-export class Images extends WorkerEntrypoint<Env, { emulator: string }> implements ImageBucket, SnapshotBucket {
+/** `snapshotFormat`: the format of the snapshots that this binding reads and writes. */
+export class Images extends WorkerEntrypoint<Env, { snapshotFormat: string }> implements ImageBucket, SnapshotBucket {
   snapshotManifest(name: string): Promise<SnapshotManifest | null> {
-    return readSnapshotManifest(this.env.BUCKET, this.ctx.props.emulator, name);
+    return readSnapshotManifest(this.env.BUCKET, this.ctx.props.snapshotFormat, name);
   }
 
   async snapshotPart(name: string, revision: string, index: number): Promise<ArrayBuffer> {
-    const key = snapshotPartKey(this.ctx.props.emulator, name, revision, index);
+    const key = snapshotPartKey(this.ctx.props.snapshotFormat, name, revision, index);
     const part = await readUnchanging(this.env.BUCKET, key, (work) => this.ctx.waitUntil(work));
     if (!part) throw new Error(`The snapshot ${name} has no part ${index}`);
     return part;
@@ -59,13 +59,13 @@ export class Images extends WorkerEntrypoint<Env, { emulator: string }> implemen
 
   async putSnapshotPart(name: string, revision: string, index: number, data: Uint8Array): Promise<void> {
     // A part is written once: it is read through a cache that keeps it (see readUnchanging)
-    const key = snapshotPartKey(this.ctx.props.emulator, name, revision, index);
+    const key = snapshotPartKey(this.ctx.props.snapshotFormat, name, revision, index);
     const put = await this.env.BUCKET.put(key, data, { onlyIf: new Headers({ "If-None-Match": "*" }) });
     if (!put) throw new Error(`The snapshot ${name} has a part ${index} of the revision ${revision} already`);
   }
 
   async putSnapshotManifest(name: string, manifest: SnapshotManifest): Promise<void> {
-    await this.env.BUCKET.put(snapshotManifestKey(this.ctx.props.emulator, name), JSON.stringify(manifestSchema.parse(manifest)));
+    await this.env.BUCKET.put(snapshotManifestKey(this.ctx.props.snapshotFormat, name), JSON.stringify(manifestSchema.parse(manifest)));
   }
 
   async size(key: string): Promise<number> {

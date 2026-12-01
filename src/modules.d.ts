@@ -10,10 +10,11 @@ declare module "*/manifest.json" {
   /** Changes when the engine or the emulator does. */
   export const id: string;
   /**
-   * Changes when the emulator does. The modules of its JIT and the snapshots of machines are of
-   * use to every engine with the same emulator.
+   * How a snapshot is written: the version of the state that the emulator saves, and the form of
+   * guest RAM in the store. A snapshot is of use to every engine with the same format, whatever
+   * build of the emulator it has.
    */
-  export const emulator: string;
+  export const snapshotFormat: string;
 }
 
 declare module "*.bin" {

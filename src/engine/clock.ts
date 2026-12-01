@@ -15,14 +15,12 @@ const MS_PER_INSTRUCTION_MAX = 1e-3;
 /** The rate is measured over at least this much time in which the guest executed. */
 const MEASURED_MS = 20;
 /**
- * A turn runs the guest for about this long. Nothing else happens in the engine meanwhile, and
- * every turn is a call from the object that owns the machine. How much work that is follows the
- * measured rate, within these bounds: code and devices differ a lot in what a unit of work
- * costs, and the first turn after the guest changes from fast code to slow is long.
+ * How much work the cpu is given for one run follows the measured rate, within these bounds:
+ * code and devices differ a lot in what a unit of work costs, and the first run after the guest
+ * changes from fast code to slow is long.
  */
-export const TURN_MS = 8;
-const TURN_WORK_MIN = 2_000;
-const TURN_WORK_MAX = 2_000_000;
+const RUN_WORK_MIN = 2_000;
+const RUN_WORK_MAX = 8_000_000;
 /** The clock is never behind the real time that it was last told, and never further ahead than this. */
 const MAX_AHEAD_MS = 90;
 /**
@@ -47,8 +45,6 @@ export class Clock {
   instructions = 0;
   /** The share of the time that the engine computed lately. */
   busyShare = 0;
-  /** How much work a turn is (see TURN_MS). */
-  turnWork = 20_000;
 
   private virtual: number;
   /** The real time that the clock was last told, on the scale of `virtual`. */
@@ -79,22 +75,27 @@ export class Clock {
   /** Milliseconds that the machine has run. Never goes back. */
   readonly now = (): number => (this.executing && this.cpu ? this.cpu.clock_now() : this.virtual);
 
+  /** The work that the cpu does in `ms`, at the rate that was measured. */
+  workIn(ms: number): number {
+    return Math.round(Math.min(Math.max(ms / this.msPerInstruction, RUN_WORK_MIN), RUN_WORK_MAX));
+  }
+
   /** The guest starts to execute. */
-  beginTurn(): void {
+  beginRun(): void {
     if (!this.cpu) return;
     this.cpu.clock_begin(this.virtual, this.real, this.msPerInstruction, MAX_AHEAD_MS);
     this.executing = true;
   }
 
-  /** Returns whether the guest executed anything. Work is instructions, and more for slow ones (count_work in Stratum). */
-  endTurn(): boolean {
-    if (!this.cpu || !this.executing) return false;
+  /** Returns the work that the guest did: instructions, and more for slow ones (count_work in Stratum). */
+  endRun(): number {
+    if (!this.cpu || !this.executing) return 0;
     this.virtual = this.cpu.clock_now();
     const work = this.cpu.clock_end();
     this.executing = false;
     this.workThisWindow += work;
     this.instructions += work;
-    return work > 0;
+    return work;
   }
 
   /** The engine waited this long, by its own clock: the guest slept, and time passed without it. */
@@ -146,7 +147,6 @@ export class Clock {
       if (this.busyMeasuredMs >= MEASURED_MS) {
         const measured = this.busyMeasuredMs / this.workMeasured;
         this.msPerInstruction = Math.min(Math.max(measured, MS_PER_INSTRUCTION_MIN), MS_PER_INSTRUCTION_MAX);
-        this.turnWork = Math.min(Math.max(TURN_MS / this.msPerInstruction, TURN_WORK_MIN), TURN_WORK_MAX);
         this.workMeasured = 0;
         this.busyMeasuredMs = 0;
       }

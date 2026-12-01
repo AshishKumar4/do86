@@ -8,7 +8,7 @@ connects over a WebSocket, gets the screen as tile updates and sends keyboard an
 - **Production**: https://do86.dev, also https://do86.ashishkumarsingh.com (worker `do86`,
   `--env production`)
 - Both use the bucket `do86-assets`: images, JIT packs and snapshots are shared, so a snapshot
-  that staging publishes serves production as long as both run the same Stratum build.
+  that staging publishes serves production as long as both write snapshots in the same format.
 - **do86 repo**: GitHub `AshishKumar4/do86`
 - **stratum repo**: GitHub `AshishKumar4/stratum`, cloned next to do86 (`../stratum`)
 
@@ -22,10 +22,11 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
   through the Worker Loader. A machine runs in slices: one invocation of the object's `alarm`
   starts the machine if a browser asked, or puts it to sleep when nobody is connected (`awake`).
   Then it runs the machine for up to 15 s (`run`) and looks after it meanwhile (`tend`: save it,
-  load new JIT modules), and sets the alarm for now. The guest executes one turn of about 8 ms
-  in each call `engine.tick` of `run` (`Machine.turn`). The engine chains no timers:
-  a machine that is not called stands still, and between two calls the engine is free for
-  browsers, the network and other calls.
+  load new JIT modules), and sets the alarm for now. Each call `engine.tick` of `run` is one
+  turn of the guest, about 24 ms of its time (`Machine.takeTurn`): the cpu runs, and where the
+  guest has nothing to do it sleeps in the engine until a timer or a device wakes it, as often
+  as that fits. A machine that is not called stands still, and between two calls the engine is
+  free for browsers, the network and other calls.
   A machine keeps the version of the JIT pack that its engine was loaded with (`Stored.pack`),
   also when the platform resets the object: other modules are other code, and that is a new
   isolate. To load new JIT modules the object saves the machine and restarts itself (`restart`,
@@ -96,6 +97,16 @@ Do not assume platform behaviour. These were measured; measure again before you 
   that took the duration of a call from `Date.now()` before and after it measured nothing: the
   rate jumped between its bounds. An earlier clock that measured inside the engine took turns
   of 0.4 ms for a guest in a tight loop, 2400 of them per second.
+- **A call from the owner to the engine and back costs 2.5 to 4.5 ms.** An idle OpenBSD (a tick
+  every 10 ms) got 80 calls a second; a FreeBSD that idled at 1000 Hz got 220. When every run of
+  the cpu and every sleep of the guest was a call, a guest that computed in turns of 8 ms spent
+  a third of its time between calls, and one with a fast timer lost most of its ticks. A turn
+  is 24 ms of the guest's time now, with its runs and sleeps inside one call.
+- **A timer of the engine fires early.** Against the clock of the owner, `setTimeout(50)` in the
+  engine took 40 ms with nothing else in the engine and 23 ms beside a running guest, while the
+  engine's own clock said 50 each time. A timer that is set after 70 ms of computing takes as
+  long as one that is set without. The engine cannot trust what it measures of a sleep: the time
+  that the owner tells is the truth, and the clock of the guest is held to it (`MAX_AHEAD_MS`).
 - **Calls between an object and its facet starve everything else.** A loop
   `await engine.tick()` whose calls each compute for milliseconds is answered and called again
   without the platform looking at anything else: no screen, no stats, no answer to `report()`
@@ -234,8 +245,10 @@ Do not assume platform behaviour. These were measured; measure again before you 
 - 19 of 25 catalog systems boot within seven minutes (table in README.md). Not FreeBSD, ToaruOS,
   SliTaz. Slax, antiX and Lubuntu reach their desktops after about 30 minutes; from their
   snapshots in 25 to 85 s. A snapshot is published with `--publish` of `scripts/e2e.ts` or
-  `POST /api/machines/<id>/publish`, and it belongs to one build of the emulator: after a change
-  of Stratum or of a BIOS, all of them have to be published again.
+  `POST /api/machines/<id>/publish`. A snapshot belongs to a format (`snapshotFormat`: Stratum's
+  `STATE_VERSION` and the form of guest RAM in the store), not to a build: a change of Stratum
+  that leaves the saved state alone keeps every snapshot. Whoever changes what `save_state`
+  writes raises `STATE_VERSION` in Stratum, and then all of them have to be published again.
 - **A machine is reset once when it begins to work hard** (see Platform facts), and it goes back
   to its last save, at most a few seconds old. Measured on 2026-12-01 with 8 cold boots of
   OpenBSD for 180 s: 7 resets. Six machines had one at 32 to 42 s, one had one at 72 s after it

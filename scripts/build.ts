@@ -4,6 +4,8 @@
 import { createHash } from "node:crypto";
 import { cp, mkdir, rm } from "node:fs/promises";
 import { build } from "esbuild";
+import { RAM_FORMAT } from "../src/shared/formats";
+import { STATE_VERSION } from "../vendor/stratum/libv86.mjs";
 
 const root = new URL("..", import.meta.url).pathname;
 const vendor = `${root}vendor/stratum`;
@@ -39,7 +41,7 @@ await Bun.write(
   `${engine}/manifest.json`,
   JSON.stringify({
     id: await digest(["engine.txt", "v86.bin", "seabios.bin", "vgabios.bin"].map((file) => `${engine}/${file}`)),
-    emulator: await digest(["libv86.mjs", "v86.wasm", "seabios.bin", "vgabios.bin"].map((file) => `${vendor}/${file}`)),
+    snapshotFormat: `state${STATE_VERSION}-ram${RAM_FORMAT}`,
   }),
 );
 

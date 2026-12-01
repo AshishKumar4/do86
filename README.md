@@ -47,8 +47,9 @@ engine restarts. A restart takes 2 to 4 s and keeps the screen. Machines that bo
 images share their modules.
 
 **The engine has no clock.** Inside a facet, time stands still while code runs. The Durable
-Object calls the engine once per turn (about 8 ms of guest execution) and passes the real time
-with each call. Within a turn, guest time follows the instructions executed.
+Object calls the engine once per turn (about 24 ms of guest time) and passes the real time with
+each call. Within a turn the CPU runs, and sleeps where the guest idles; guest time follows the
+instructions executed.
 
 **Storage is one table of 64 KiB blocks** with two rows per block. Writes never touch the row
 of the last checkpoint, and a checkpoint is one small write that commits everything since the

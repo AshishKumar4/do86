@@ -13014,6 +13014,7 @@ FileNotFoundError.prototype = Error.prototype;
 typeof module < "u" && typeof module.exports < "u" ? module.exports.V86 = V86 : typeof window < "u" ? window.V86 = V86 : typeof importScripts == "function" && (self.V86 = V86);
 export {
   FetchNetworkAdapter,
+  STATE_VERSION,
   V86,
   fake_network_exports as fake_network
 };

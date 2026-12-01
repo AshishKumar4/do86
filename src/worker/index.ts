@@ -1,7 +1,7 @@
 // The entry of the worker: the pages, the API of machines, and TCP connections to them.
 
 import { z } from "zod";
-import { emulator } from "../../dist/engine/manifest.json";
+import { snapshotFormat } from "../../dist/engine/manifest.json";
 import { CATALOG } from "../shared/catalog";
 import type { Env } from "./env";
 import { readSnapshotManifest } from "./images";
@@ -74,15 +74,18 @@ async function copyImage(request: Request, env: Env, file: string): Promise<Resp
   return Response.json({ key: object.key, size: object.size });
 }
 
-/** The systems of the catalog that a new machine continues from a snapshot of: one of this emulator and of the machine as the catalog has it now. */
-/** The catalog systems that have a snapshot. Reading 25 manifests takes a second or two: the answer is cached for a minute. */
+/**
+ * The systems of the catalog that a new machine continues from a snapshot of: one of this format
+ * and of the machine as the catalog has it now. Reading the manifests takes a second or two: the
+ * answer is cached for a minute.
+ */
 async function snapshots(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   // Under a name of its own: the headers of a request, like Range, change what the cache answers
   const key = new URL("/api/snapshots", request.url).href;
   const cached = await caches.default.match(key);
   if (cached) return cached;
   const names = Object.keys(CATALOG);
-  const manifests = await Promise.all(names.map((name) => readSnapshotManifest(env.BUCKET, emulator, name)));
+  const manifests = await Promise.all(names.map((name) => readSnapshotManifest(env.BUCKET, snapshotFormat, name)));
   const response = Response.json(
     names.filter((name, i) => manifests[i]?.spec === JSON.stringify(catalogSpec(name))),
     { headers: { "Cache-Control": "public, max-age=60" } },

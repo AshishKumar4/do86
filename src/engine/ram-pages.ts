@@ -7,8 +7,6 @@
 
 import { BLOCK_SIZE, Kind, SYNC_BYTES, isZero, type BlockStore } from "./store";
 
-/** How guest RAM lies in the store. A checkpoint of another form cannot be continued. */
-export const RAM_FORMAT = 2;
 export const PAGE_SIZE = 4096;
 const GROUP_PAGES = BLOCK_SIZE / PAGE_SIZE;
 /** A row starts with one bit for each page of the group: the page follows, or it is all zeros. */

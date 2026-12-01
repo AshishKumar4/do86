@@ -11,7 +11,8 @@ import { Jit } from "./jit";
 import { Media, type ImageBucket } from "./media";
 import { Network } from "./network";
 import { exportSnapshot, importSnapshot, type SnapshotBucket, type SnapshotManifest } from "./snapshot";
-import { PAGE_SIZE, RAM_FORMAT, RamPages } from "./ram-pages";
+import { RAM_FORMAT } from "../shared/formats";
+import { PAGE_SIZE, RamPages } from "./ram-pages";
 import { BLOCK_SIZE, BlockStore, Kind, SYNC_BYTES } from "./store";
 import seabios from "./seabios.bin";
 import vgabios from "./vgabios.bin";
@@ -44,6 +45,14 @@ const KEYS_MAX = 2048;
  */
 const IDLE_MS_MIN = 1;
 const IDLE_MS_MAX = 100;
+/**
+ * A turn lasts about this long (see takeTurn). Nothing of the browser or the network reaches the
+ * engine while the cpu runs, and the clock of the guest gets ahead of the time that it was told
+ * by no more than this.
+ */
+const TURN_MS = 24;
+/** A run of the cpu takes this much of a turn at least: a turn has to end, whatever the guest does. */
+const RUN_MS_MIN = 0.1;
 
 /** A checkpoint is written in steps of this many blocks, each made durable before the next. */
 const SAVE_STEP_BLOCKS = SYNC_BYTES / BLOCK_SIZE;
@@ -93,7 +102,7 @@ export interface MachineEvents {
   status(state: MachineState, detail: string): void;
   serial(data: Uint8Array): void;
   pointer(absolute: boolean): void;
-  /** A turn ended: the screen may have changed. */
+  /** The cpu ran: the screen may have changed. */
   turn(): void;
   /** The guest of `machine` switched itself off. */
   poweredOff(machine: Machine): void;
@@ -352,8 +361,7 @@ export class Machine {
   /**
    * One turn of the guest, at the real time `realNow` (see Clock). The machine executes only in
    * these calls: the object that owns it waits for each, so the guest never runs unattended, and
-   * between two calls the engine is free for the browser, the network and its timers. A guest
-   * that has nothing to do sleeps in the call until a device wakes it.
+   * between two calls the engine is free for the browser, the network and its timers.
    */
   turn(realNow: number): Promise<void> {
     this.turning ??= this.takeTurn(realNow).finally(() => {
@@ -367,6 +375,13 @@ export class Machine {
     return this.state !== "running" || !this.resume || this.poweringOff;
   }
 
+  /**
+   * A turn is TURN_MS of the guest's time: the cpu runs, and where the guest has nothing to do
+   * it sleeps until a timer of its own or a device wakes it, as often as that fits. A call from
+   * the owner and back costs 2 to 5 ms. When every run of the cpu and every sleep was a call,
+   * a guest with a timer of 1000 Hz got 220 of its ticks a second, and a guest that computed
+   * spent a third of its time between calls (staging, 2026-12-01).
+   */
   private async takeTurn(realNow: number): Promise<void> {
     // A machine that stands still keeps no time: a guest takes a step of its clock for a hang
     if (this.stands()) {
@@ -379,30 +394,44 @@ export class Machine {
     }
     this.clock.sync(realNow);
 
-    this.pressKey();
-    const keyMs = this.keys.length > 0 ? this.keyDueAt - this.clock.now() : Infinity;
-    const idleMs = Math.min(this.idleUntil - this.clock.now(), keyMs);
-    if (idleMs > 0) {
-      const before = performance.now();
-      await this.sleep(Math.min(Math.max(Math.ceil(idleMs), IDLE_MS_MIN), IDLE_MS_MAX));
-      if (this.stands()) return;
-      this.clock.waited(performance.now() - before);
+    for (let spentMs = 0; spentMs < TURN_MS; ) {
       this.pressKey();
-    }
+      const keyMs = this.keys.length > 0 ? this.keyDueAt - this.clock.now() : Infinity;
+      const idleMs = Math.min(this.idleUntil - this.clock.now(), keyMs);
+      if (idleMs > 0) {
+        // A guest that begins its turn idle may sleep longer than a turn: nothing is lost by it
+        const longest = spentMs === 0 ? IDLE_MS_MAX : TURN_MS - spentMs;
+        const before = performance.now();
+        await this.sleep(Math.min(Math.max(Math.ceil(idleMs), IDLE_MS_MIN), Math.ceil(longest)));
+        if (this.stands()) return;
+        const sleptMs = performance.now() - before;
+        this.clock.waited(sleptMs);
+        spentMs += Math.max(sleptMs, IDLE_MS_MIN);
+        continue;
+      }
 
-    if (this.resume) this.execute(this.resume);
-    if (this.store.unsyncedBytes >= SYNC_BYTES || this.ram.overfull) {
-      // Evicted memory and disk writes: the guest waits until the storage has taken them. The
-      // turn itself counts for the speed of the guest: a guest that pages is that slow, and a
-      // clock that left these turns out took the speed of the others for all (500 million
-      // instructions per second measured, 29 million executed)
-      const before = performance.now();
-      await this.ram.drain();
-      if (this.store.unsyncedBytes >= SYNC_BYTES) await this.store.sync();
-      // Not if a save began meanwhile: a machine that stands still keeps no time
-      if (!this.stands()) this.clock.waited(performance.now() - before);
+      if (!this.resume) return;
+      const work = this.execute(this.resume, this.clock.workIn(TURN_MS - spentMs));
+      spentMs += Math.max(work * this.clock.msPerInstruction, RUN_MS_MIN);
+      if (this.stands()) return;
+
+      if (this.store.unsyncedBytes >= SYNC_BYTES || this.ram.overfull) {
+        // Evicted memory and disk writes: the guest waits until the storage has taken them.
+        // The run itself counts for the speed of the guest: a guest that pages is that slow,
+        // and a clock that left these runs out took the speed of the others for all (500
+        // million instructions per second measured, 29 million executed)
+        const before = performance.now();
+        await this.ram.drain();
+        if (this.store.unsyncedBytes >= SYNC_BYTES) await this.store.sync();
+        this.cpu.ram_writes_synced();
+        // Not if a save began meanwhile: a machine that stands still keeps no time
+        if (this.stands()) return;
+        this.clock.waited(performance.now() - before);
+        // How long the storage took is not known in advance: the turn ends here
+        return;
+      }
+      this.cpu.ram_writes_synced();
     }
-    this.cpu.ram_writes_synced();
   }
 
   /** Give the guest the next key that waits, if it is due. */
@@ -443,27 +472,30 @@ export class Machine {
     });
   }
 
-  private execute(resume: () => void): void {
+  /** Run the cpu for `work` at most. Returns the work that it did. */
+  private execute(resume: () => void, work: number): number {
     this.turns++;
-    this.cpu.set_main_loop_work(Math.round(this.clock.turnWork));
-    this.clock.beginTurn();
+    this.cpu.set_main_loop_work(work);
+    this.clock.beginRun();
     this.resume = null;
     this.idleUntil = 0;
     try {
       resume();
-      const worked = this.clock.endTurn();
+      const done = this.clock.endRun();
       // A guest that executed nothing and did not say how long it has nothing to do waits for
-      // its clock to move: it sleeps for a moment instead of taking turn after turn
-      if (this.idleUntil === 0 && !worked) this.idleUntil = this.clock.now() + IDLE_MS_MIN;
+      // its clock to move: it sleeps for a moment instead of running again and again
+      if (this.idleUntil === 0 && done === 0) this.idleUntil = this.clock.now() + IDLE_MS_MIN;
 
       if (this.serialOut.length > 0) {
         this.events.serial(Uint8Array.from(this.serialOut));
         this.serialOut = [];
       }
       this.events.turn();
+      return done;
     } catch (error) {
-      this.clock.endTurn();
+      this.clock.endRun();
       this.fail(error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error));
+      return 0;
     }
   }
 

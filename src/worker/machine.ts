@@ -5,7 +5,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import engineCode from "../../dist/engine/engine.txt";
-import { emulator, id as engineId } from "../../dist/engine/manifest.json";
+import { id as engineId, snapshotFormat } from "../../dist/engine/manifest.json";
 import seabios from "../../dist/engine/seabios.bin";
 import v86Wasm from "../../dist/engine/v86.bin";
 import vgabios from "../../dist/engine/vgabios.bin";
@@ -402,7 +402,7 @@ export class MachineDO extends DurableObject<Env> {
     let now = this.machine;
     if (now.booted === undefined) {
       // Decided once: a machine that begins from a snapshot begins where another one had booted
-      const snapshot = now.os === null ? null : await readSnapshotManifest(this.env.BUCKET, emulator, now.os);
+      const snapshot = now.os === null ? null : await readSnapshotManifest(this.env.BUCKET, snapshotFormat, now.os);
       now = { ...this.machine, booted: snapshot !== null };
       this.ctx.storage.kv.put<Stored>("machine", now);
     }
@@ -444,7 +444,7 @@ export class MachineDO extends DurableObject<Env> {
           "vgabios.bin": { data: vgabios },
           ...packModules(pack, phase),
         },
-        env: { IMAGES: this.ctx.exports.Images({ props: { emulator } }) },
+        env: { IMAGES: this.ctx.exports.Images({ props: { snapshotFormat } }) },
         tails: [this.ctx.exports.EngineLog({ props: { machine: this.ctx.id.name ?? "" } })],
       };
     });
