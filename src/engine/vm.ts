@@ -212,7 +212,7 @@ export class Machine {
       },
       jit_modules: jit,
       network_adapter: (bus) => (parts.network = new Network(bus)),
-      screen_adapter: (fillBuffer) => (parts.display = new Display(fillBuffer)),
+      screen_adapter: (fillBuffer) => (parts.display = new Display(fillBuffer, () => emulator.v86.cpu.wasm_memory.buffer)),
     });
     media.decompress = (size, compressed) => emulator.zstd_decompress(size, compressed);
     emulator.add_listener("emulator-loaded", () => loaded.resolve());
@@ -360,7 +360,8 @@ export class Machine {
       // instructions per second measured, 29 million executed)
       const before = performance.now();
       await this.store.sync();
-      this.clock.waited(performance.now() - before);
+      // Not if a save began meanwhile: a machine that stands still keeps no time
+      if (!this.stands()) this.clock.waited(performance.now() - before);
     }
     this.cpu.ram_writes_synced();
   }

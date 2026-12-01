@@ -129,6 +129,8 @@ export interface RamStats {
 }
 
 export interface CPU {
+  /** The memory of the emulator. Its buffer is another one after the memory grew. */
+  wasm_memory: WebAssembly.Memory;
   ram_save_changed(store: (extent: number, bytes: Uint8Array) => void, maxExtents: number): boolean;
   ram_save_low(store: (extent: number, bytes: Uint8Array) => void): void;
   ram_restore_from_store(storedExtents: Iterable<number>): void;

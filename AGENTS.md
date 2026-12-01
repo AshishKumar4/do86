@@ -98,7 +98,11 @@ Do not assume platform behaviour. These were measured; measure again before you 
   tens of milliseconds in which the guest does not execute, and the engine cannot measure
   them: they count as the guest's time, the measured speed falls, and turns shrink. A frame
   carries at most 128 thousand pixels; the rest of a large change follows in the next frames
-  (`src/engine/display.ts`). Timing the screen from the supervisor does not work: its clock
+  (`src/engine/display.ts`). The rows that wait are read from the memory of the emulator as it
+  is then: the array that the device passed is detached when that memory grows, which it does
+  after a restore, and a Lubuntu desktop from a snapshot stayed black below row 384. The device
+  also says its mode again whenever the guest enables the display; forgetting what the browsers
+  have at that left bands black. Timing the screen from the supervisor does not work: its clock
   moves in steps (see above), and two tries with it made the measured rate jump between 1 and
   500 million instructions per second.
 - **The time of the guest is computed in the cpu.** A guest that reads a timer in a loop (RDTSC,
@@ -175,7 +179,7 @@ Do not assume platform behaviour. These were measured; measure again before you 
 
 - 19 of 25 catalog systems boot within seven minutes (table in README.md). Not FreeBSD, ToaruOS,
   SliTaz. Slax, antiX and Lubuntu reach their desktops after about 30 minutes; from their
-  snapshots in 33 to 85 s. A snapshot is published with `--publish` of `scripts/e2e.ts` or
+  snapshots in 25 to 85 s. A snapshot is published with `--publish` of `scripts/e2e.ts` or
   `POST /api/machines/<id>/publish`, and it belongs to one build of the emulator: after a change
   of Stratum or of a BIOS, all of them have to be published again.
 - **A machine is reset once when it begins to work hard** (see Platform facts), and it goes back

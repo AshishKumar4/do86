@@ -12,15 +12,28 @@ const TILE_HEIGHT = 16;
 /** Screens larger than this are not sent. */
 const MAX_PIXELS = 1920 * 1200;
 /**
- * One frame carries at most this many pixels; what is left of a larger change follows in the
- * next frames. Packing a whole screen takes tens of milliseconds in which the guest does not
- * execute, and a guest that redraws all the time would pay that thirty times a second.
+ * One frame carries about this many pixels, up to a band of tiles more; what is left of a larger
+ * change follows in the next frames. Packing a whole screen takes tens of milliseconds in which
+ * the guest does not execute, and a guest that redraws all the time would pay that thirty times
+ * a second. A planar screen is small and goes out whole, and so does the first frame for a
+ * browser that connects.
  */
 const FRAME_PIXELS_MAX = 128 * 1024;
 /** Fast compression: the cost is paid on every frame. */
 const DEFLATE = { level: 1 } as const;
 
 type Message = Extract<ServerMessage, { type: "frame" | "text" }>;
+
+/**
+ * A layer that the device drew, and where its picture is in the memory of the emulator. The
+ * array that the device passes is of no use later: when the memory grows it is detached, and
+ * the device passes a new one only with the next thing that the guest draws.
+ */
+interface Drawn {
+  layer: ScreenLayer;
+  offset: number;
+  pixels: number;
+}
 
 export class Display implements ScreenAdapter {
   private graphical = false;
@@ -33,9 +46,11 @@ export class Display implements ScreenAdapter {
   private pixels = new Uint8Array(0);
   private pixelBytes = 0;
   /** What the device drew last, and the rows of the screen that the browsers may not have yet. */
-  private layers: ScreenLayer[] = [];
+  private layers: Drawn[] = [];
   private pendingTop = 0;
   private pendingBottom = 0;
+  /** The row where the last frame stopped: the next one goes on from there. */
+  private pendingFrom = 0;
 
   private columns = 0;
   private rows = 0;
@@ -43,8 +58,14 @@ export class Display implements ScreenAdapter {
   private cursor = { row: 0, column: 0, visible: true };
   private textChanged = false;
 
-  /** `fillBuffer` makes the display device report what it redrew, through update_buffer. */
-  constructor(private readonly fillBuffer: () => void) {
+  /**
+   * `fillBuffer` makes the display device report what it redrew, through update_buffer.
+   * `memory` is the memory of the emulator as it is now.
+   */
+  constructor(
+    private readonly fillBuffer: () => void,
+    private readonly memory: () => ArrayBuffer,
+  ) {
     this.set_size_text(80, 25);
   }
 
@@ -97,7 +118,11 @@ export class Display implements ScreenAdapter {
 
   update_buffer(layers: ScreenLayer[]): void {
     if (this.shown.length === 0) return;
-    this.layers = layers;
+    this.layers = layers.map((layer) => ({
+      layer,
+      offset: layer.image_data.data.byteOffset,
+      pixels: layer.image_data.data.byteLength >> 2,
+    }));
     for (const layer of layers) {
       const { top, height } = this.visibleRows(layer);
       if (top >= height) continue;
@@ -119,23 +144,39 @@ export class Display implements ScreenAdapter {
   private takePending(): void {
     const [only] = this.layers;
     if (!only) return;
-    if (this.layers.length === 1) {
-      // One layer is a window into a picture of the whole screen, of which the device redraws
-      // parts: the rows that are still pending can lie outside the window of its last update
-      const next = this.takeRows(only, this.pendingTop - only.screen_y, this.pendingBottom - only.screen_y, FRAME_PIXELS_MAX * 3);
-      if (next !== null) {
-        this.pendingTop = next;
-        return;
+    if (this.layers.length > 1) {
+      for (const drawn of this.layers) {
+        const rows = this.visibleRows(drawn.layer);
+        this.takeRows(drawn, rows.top, rows.height, Infinity);
       }
-    } else {
-      // Several layers are a small planar screen: it goes out whole
-      for (const layer of this.layers) {
-        const rows = this.visibleRows(layer);
-        this.takeRows(layer, rows.top, rows.height, Infinity);
+      this.pendingTop = 0;
+      this.pendingBottom = 0;
+      return;
+    }
+    // One layer is a window into a picture of the whole screen, of which the device redraws
+    // parts: the rows that wait can lie outside the window of its last update. From where the
+    // last frame stopped to the end, then from the start: rows that change all the time do not
+    // keep the others waiting
+    const budget = FRAME_PIXELS_MAX * 3;
+    const from = this.pendingFrom > this.pendingTop && this.pendingFrom < this.pendingBottom ? this.pendingFrom : this.pendingTop;
+    const screenY = only.layer.screen_y;
+    const stopped = this.takeRows(only, from - screenY, this.pendingBottom - screenY, budget);
+    if (stopped !== null) {
+      this.pendingFrom = stopped;
+      return;
+    }
+    if (from > this.pendingTop) {
+      this.pendingFrom = this.pendingTop;
+      if (this.pixelBytes >= budget) return;
+      const stoppedBefore = this.takeRows(only, this.pendingTop - screenY, from - screenY, budget);
+      if (stoppedBefore !== null) {
+        this.pendingFrom = stoppedBefore;
+        return;
       }
     }
     this.pendingTop = 0;
     this.pendingBottom = 0;
+    this.pendingFrom = 0;
   }
 
   /**
@@ -143,10 +184,8 @@ export class Display implements ScreenAdapter {
    * until `limit` bytes of pixels are taken. Returns the row of the screen to go on from, or
    * null if it got to the end.
    */
-  private takeRows(layer: ScreenLayer, top: number, bottom: number, limit: number): number | null {
-    // Its memory was replaced when the memory of the emulator grew: the device draws again
-    if (layer.image_data.data.length === 0) return null;
-    const source = new Uint32Array(layer.image_data.data.buffer, layer.image_data.data.byteOffset, layer.image_data.data.byteLength >> 2);
+  private takeRows({ layer, offset, pixels }: Drawn, top: number, bottom: number, limit: number): number | null {
+    const source = new Uint32Array(this.memory(), offset, pixels);
     const stride = layer.image_data.width;
     const left = Math.max(0, -layer.screen_x, -layer.buffer_x);
     const width = Math.min(layer.buffer_width, this.width - layer.screen_x, stride - layer.buffer_x);

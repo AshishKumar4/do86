@@ -108,13 +108,13 @@ are the times from the creation of a machine until it was there, in the same run
 | MINIX 3 | 10 s |
 | SerenityOS, ReactOS, Redox | 14 to 15 s |
 | Haiku | 56 s (505 MB to copy) |
-| antiX 26 | 33 s |
-| Slax 12 | 63 s |
-| Lubuntu 18.04 | 85 s |
+| antiX 26 | 25 to 33 s |
+| Slax 12 | 27 to 63 s |
+| Lubuntu 18.04 | 39 to 85 s |
 
 The three Linux desktops are there for this reason. A cold boot of a current desktop Linux runs
 almost only code that the JIT has not compiled before, at 30 to 70 million instructions per
-second, and takes half an hour. From a snapshot the desktop is there in about a minute, with the
+second, and takes half an hour. From a snapshot the desktop is there within a minute or so, with the
 compiled code of the boot before it. It is still a slow PC: the desktop answers, a browser in it
 is a test of patience.
 

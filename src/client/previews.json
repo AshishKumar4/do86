@@ -42,7 +42,7 @@
   ]
  },
  "linux4": {
-  "bootSeconds": 16,
+  "bootSeconds": 4,
   "text": [
    ": 0 ANSI: 1 CCS",
    "[    2.442295] sr 1:0:0:0: [sr0] scsi-1 drive",
@@ -92,20 +92,20 @@
   "picture": true
  },
  "haiku": {
-  "bootSeconds": 27,
+  "bootSeconds": 24,
   "picture": true
  },
  "slitaz": {
   "bootSeconds": null
  },
  "aqeous": {
-  "bootSeconds": null,
+  "bootSeconds": 2,
   "text": [
    ">"
   ]
  },
  "dsl": {
-  "bootSeconds": 6,
+  "bootSeconds": 5,
   "picture": true
  },
  "tilck": {
@@ -224,15 +224,15 @@
   "bootSeconds": null
  },
  "slax": {
-  "bootSeconds": 63,
+  "bootSeconds": 37,
   "picture": true
  },
  "lubuntu": {
-  "bootSeconds": 85,
+  "bootSeconds": 54,
   "picture": true
  },
  "antix": {
-  "bootSeconds": 33,
+  "bootSeconds": 29,
   "picture": true
  }
 }
