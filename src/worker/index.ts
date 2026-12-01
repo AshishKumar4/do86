@@ -75,21 +75,26 @@ async function copyImage(request: Request, env: Env, file: string): Promise<Resp
 }
 
 /** The systems of the catalog that a new machine continues from a snapshot of: one of this emulator and of the machine as the catalog has it now. */
-async function snapshots(env: Env): Promise<Response> {
+/** The catalog systems that have a snapshot. Reading 25 manifests takes a second or two: the answer is cached for a minute. */
+async function snapshots(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const cached = await caches.default.match(request);
+  if (cached) return cached;
   const names = Object.keys(CATALOG);
   const manifests = await Promise.all(names.map((name) => readSnapshotManifest(env.BUCKET, emulator, name)));
-  return Response.json(
+  const response = Response.json(
     names.filter((name, i) => manifests[i]?.spec === JSON.stringify(catalogSpec(name))),
     { headers: { "Cache-Control": "public, max-age=60" } },
   );
+  ctx.waitUntil(caches.default.put(request, response.clone()));
+  return response;
 }
 
 export default {
-  async fetch(request, env): Promise<Response> {
+  async fetch(request, env, ctx): Promise<Response> {
     const url = new URL(request.url);
     const [, area, ...path] = url.pathname.split("/");
 
-    if (area === "api" && path.join("/") === "snapshots") return snapshots(env);
+    if (area === "api" && path.join("/") === "snapshots" && request.method === "GET") return snapshots(request, env, ctx);
     if (area === "api" && path[0] === "images" && path.length === 2 && path[1] !== undefined && request.method === "PUT") {
       return copyImage(request, env, path[1]);
     }

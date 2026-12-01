@@ -12,7 +12,7 @@ import vgabios from "../../dist/engine/vgabios.bin";
 import type { Engine, Report, SnapshotManifest } from "../engine";
 import type { MachineSpec } from "../shared/catalog";
 import type { Env } from "./env";
-import { NO_PACK, newestVersion, packKey, packModules, readPack, updatePack, type PackVersion } from "./jit-pack";
+import { NO_PACK, newestVersion, packKey, packModules, readPack, updatePack, type PackVersion, type Phase } from "./jit-pack";
 
 const ENGINE = "engine";
 const ENGINE_COMPATIBILITY_DATE = "2026-11-01";
@@ -58,6 +58,8 @@ const OPTIMIZE_MIN_UNITS = 24;
  * all the time is not worth following.
  */
 const RELOAD_AFTER_UNAVAILABLE = 400e6;
+/** A guest boots for this long, by its own clock. What it runs then is the code of a boot (see Phase). */
+const BOOT_SECONDS = 900;
 const reloadAfterUnavailable = (generation: number) => RELOAD_AFTER_UNAVAILABLE * Math.min(1.5 ** generation, 16);
 /**
  * Loading the engine again stops the machine for a second or two. It waits for a moment in
@@ -83,8 +85,11 @@ interface Stored {
    * platform moves every new isolate that computes hard, which resets this object once more.
    */
   pack?: string;
-  /** Which modules the engine gets from that version (PackVersion.selection). */
+  /** For which phase the engine got its modules from that version, and which they are (PackVersion.selections). */
+  phase?: Phase;
   selection?: string;
+  /** The guest has run for BOOT_SECONDS: from the next load on, the engine gets the modules of a machine that runs. */
+  booted?: boolean;
   /** How many modules the JIT has generated for the machine since its engine was loaded with that version. */
   newUnits?: number;
 }
@@ -388,23 +393,27 @@ export class MachineDO extends DurableObject<Env> {
 
   /** The loaded code of the engine: an isolate for this machine alone, since the emulator keeps state in its modules. */
   private async engineWorker(stored: Stored): Promise<WorkerStub> {
-    const key = await packKey(emulator, stored.spec);
+    const key = await packKey(stored.spec);
     // Read now: `stored` may be older than the last decision
     const now = this.machine;
     // The engine is loaded anew here in any case. If the machine has generated enough modules
     // since the last time, it gets the newest ones: that saves the restart that `tend` would make
     const enough = (now.newUnits ?? 0) >= OPTIMIZE_MIN_UNITS;
     let version = now.pack;
+    let phase = now.phase ?? "boot";
     if (version === undefined || enough) {
       const newest = await newestVersion(this.env.BUCKET, key);
+      const next = this.phase(now);
       // The same modules under another version would be a new isolate for nothing
-      if (version === undefined || newest.selection !== now.selection) {
+      if (version === undefined || newest.selections[next] !== now.selection) {
         const generation = version === undefined ? now.generation : now.generation + 1;
-        this.ctx.storage.kv.put<Stored>("machine", { ...now, pack: newest.version, selection: newest.selection, newUnits: 0, generation });
+        const selection = newest.selections[next];
+        this.ctx.storage.kv.put<Stored>("machine", { ...now, pack: newest.version, phase: next, selection, newUnits: 0, generation });
         version = newest.version;
+        phase = next;
       }
     }
-    return this.env.LOADER.get(`${engineId}-${version}-${this.ctx.id.toString()}`, async () => {
+    return this.env.LOADER.get(`${engineId}-${version}-${phase}-${this.ctx.id.toString()}`, async () => {
       // Read when the loader asks, not kept: a pack is megabytes, and the objects of all
       // machines share the memory of one isolate
       const pack = await readPack(this.env.BUCKET, key, version);
@@ -423,7 +432,7 @@ export class MachineDO extends DurableObject<Env> {
           "v86.wasm": { wasm: v86Wasm },
           "seabios.bin": { data: seabios },
           "vgabios.bin": { data: vgabios },
-          ...packModules(pack),
+          ...packModules(pack, phase),
         },
         env: { IMAGES: this.ctx.exports.Images({ props: { emulator } }) },
         tails: [this.ctx.exports.EngineLog({ props: { machine: this.ctx.id.name ?? "" } })],
@@ -465,7 +474,13 @@ export class MachineDO extends DurableObject<Env> {
 
   /** An engine that is loaded with the newest version of the pack gets other modules than this one has. */
   private gains(newest: PackVersion | null): boolean {
-    return newest !== null && newest.selection !== this.stored?.selection;
+    const stored = this.stored;
+    return newest !== null && stored !== undefined && newest.selections[this.phase(stored)] !== stored.selection;
+  }
+
+  /** The phase that the machine is in. The engine has the modules of `Stored.phase` until it is loaded again. */
+  private phase(stored: Stored): Phase {
+    return stored.booted ? "run" : "boot";
   }
 
   private async start(): Promise<void> {
@@ -571,12 +586,18 @@ export class MachineDO extends DurableObject<Env> {
    */
   private async collectJit(stored: Stored): Promise<PackVersion | null> {
     if (!this.running) return null;
-    const report = await this.engine(stored).takeJit();
+    const engine = this.engine(stored);
+    const report = await engine.takeJit();
     if (report.units.length + report.used.length + report.interpreted.length === 0) return null;
-    const newest = await updatePack(this.env.BUCKET, await packKey(emulator, stored.spec), report);
+    // What the guest missed in its first minutes is the code of its boot
+    const uptime = (await engine.report()).stats?.uptimeSeconds ?? 0;
+    const booted = uptime >= BOOT_SECONDS;
+    const newest = await updatePack(this.env.BUCKET, await packKey(stored.spec), report, booted ? "run" : "boot");
     const now = this.stored;
-    const added = report.units.length;
-    if (now && added > 0) this.ctx.storage.kv.put<Stored>("machine", { ...now, newUnits: (now.newUnits ?? 0) + added });
+    if (now) {
+      const newUnits = (now.newUnits ?? 0) + report.units.length;
+      this.ctx.storage.kv.put<Stored>("machine", { ...now, newUnits, booted: now.booted || booted });
+    }
     return newest;
   }
 }

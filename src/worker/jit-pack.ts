@@ -21,6 +21,11 @@ const MAX_PACK_BYTES = 8 * 1024 * 1024;
  * of four, four and three.
  */
 const LOADED_BYTES = 4 * 1024 * 1024;
+/**
+ * A machine that boots gets this much of the code of a boot. In the packs of four systems, the
+ * megabyte that was worth most held 72 to 100 % of the interpreted work (2026-12-01).
+ */
+const BOOT_BYTES = 2 * 1024 * 1024;
 const UPDATE_ATTEMPTS = 3;
 /**
  * Machines keep their version until they load new modules or sleep, which is minutes. A version
@@ -40,6 +45,11 @@ const indexEntry = z.object({
    * have it loaded, less with every report of a machine that did not need it (see updatePack).
    */
   work: z.number(),
+  /**
+   * The most instructions that a machine interpreted for lack of the module while it booted.
+   * It does not fade: a boot runs the same code every time, and runs it once.
+   */
+  boot: z.number().default(0),
 });
 type IndexEntry = z.infer<typeof indexEntry>;
 
@@ -50,13 +60,19 @@ export interface Pack {
 /** The version of a pack without modules. */
 export const NO_PACK = "none";
 
-/** A version of a pack, and a name for the modules that an engine loads from it. */
+/**
+ * What a machine does decides which modules it gets. One that boots gets the code of the boot,
+ * which later runs never ask for again; one that runs gets what machines run all the time.
+ */
+export type Phase = "boot" | "run";
+
+/** A version of a pack, and a name for the modules that an engine loads from it in each phase. */
 export interface PackVersion {
   version: string;
   /** Two versions with the same selection give an engine the same modules. */
-  selection: string;
+  selections: Record<Phase, string>;
 }
-const NO_VERSION: PackVersion = { version: NO_PACK, selection: "" };
+const NO_VERSION: PackVersion = { version: NO_PACK, selections: { boot: "", run: "" } };
 
 async function sha256(data: Uint8Array | string): Promise<string> {
   const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
@@ -65,12 +81,13 @@ async function sha256(data: Uint8Array | string): Promise<string> {
 }
 
 /**
- * Machines that boot the same images run the same code. The modules of one build of the
- * emulator are of no use to another.
+ * Machines that boot the same images run the same code. A pack outlives the build of the
+ * emulator: a module is used only where the JIT generates its very bytes again, and a build
+ * that generates other code leaves the old modules unused until they have faded.
  */
-export async function packKey(emulator: string, spec: MachineSpec): Promise<string> {
+export async function packKey(spec: MachineSpec): Promise<string> {
   const media = [spec.floppy, spec.cdrom, spec.disk, spec.sata, spec.kernel];
-  return `jit/${emulator}/${await sha256(JSON.stringify(media))}`;
+  return `jit/${await sha256(JSON.stringify(media))}`;
 }
 
 const newestKey = (key: string) => `${key}/newest.json`;
@@ -79,7 +96,7 @@ const versionKey = (key: string, version: string) => `${key}/${version}.pack`;
 /** The object that names the newest version, and the ones before it that are still kept. */
 const newest = z.object({
   version: z.string(),
-  selection: z.string(),
+  selections: z.object({ boot: z.string(), run: z.string() }),
   superseded: z.array(z.object({ version: z.string(), at: z.number() })),
 });
 type Newest = z.infer<typeof newest>;
@@ -121,7 +138,7 @@ function encode(units: Pack["units"]): Uint8Array<ArrayBuffer> {
 export async function newestVersion(bucket: R2Bucket, key: string): Promise<PackVersion> {
   const head = await readNewest(bucket, key);
   if (!head || head.version === NO_PACK || !(await bucket.head(versionKey(key, head.version)))) return NO_VERSION;
-  return { version: head.version, selection: head.selection };
+  return { version: head.version, selections: head.selections };
 }
 
 /** The pack of a version. Null if the version is not in the bucket any more. */
@@ -142,6 +159,27 @@ const UNNEEDED = 0.5;
 function byWorth(a: IndexEntry, b: IndexEntry): number {
   return b.work / b.length - a.work / a.length || (a.hash < b.hash ? -1 : 1);
 }
+function byBoot(a: IndexEntry, b: IndexEntry): number {
+  return b.boot / b.length - a.boot / a.length || (a.hash < b.hash ? -1 : 1);
+}
+
+/** Up to `bootBytes` of the modules that are worth most to a boot, then the ones that are worth most, `bytes` in all. */
+function chosen<Unit extends IndexEntry>(units: Unit[], bootBytes: number, bytes: number): Unit[] {
+  const taken = new Set<Unit>();
+  let size = 0;
+  for (const unit of units.filter((unit) => unit.boot > 0).sort(byBoot)) {
+    if (size + unit.length > bootBytes) break;
+    taken.add(unit);
+    size += unit.length;
+  }
+  for (const unit of units.toSorted(byWorth)) {
+    if (taken.has(unit)) continue;
+    if (size + unit.length > bytes) break;
+    taken.add(unit);
+    size += unit.length;
+  }
+  return [...taken];
+}
 
 /**
  * Take the report of a machine into the pack: add the modules that it generated, value every
@@ -149,7 +187,7 @@ function byWorth(a: IndexEntry, b: IndexEntry): number {
  * limit. That is a new version, the newest; a version itself never changes. Returns it. Other
  * machines update the same pack: an update that loses against one is made again.
  */
-export async function updatePack(bucket: R2Bucket, key: string, report: JitReport): Promise<PackVersion> {
+export async function updatePack(bucket: R2Bucket, key: string, report: JitReport, phase: Phase): Promise<PackVersion> {
   const hashed = await Promise.all(report.units.map(async (unit) => ({ unit, hash: await sha256(unit.code) })));
   const used = new Set(report.used);
   // By the hash that the engine computed. It decides what a module is worth, never what it is
@@ -169,17 +207,21 @@ export async function updatePack(bucket: R2Bucket, key: string, report: JitRepor
         entryPoints: unit.entryPoints,
         length: unit.code.length,
         work: 0,
+        boot: 0,
         code: unit.code,
       });
     }
     for (const unit of byHash.values()) {
       const missed = interpreted.get(unit.hash);
-      if (missed !== undefined) unit.work += missed;
-      else if (!used.has(unit.hash)) unit.work *= UNNEEDED;
+      if (missed === undefined) {
+        if (!used.has(unit.hash)) unit.work *= UNNEEDED;
+        continue;
+      }
+      unit.work += missed;
+      if (phase === "boot") unit.boot = Math.max(unit.boot, missed);
     }
 
-    let bytes = 0;
-    const kept = [...byHash.values()].sort(byWorth).filter((unit) => (bytes += unit.length) <= MAX_PACK_BYTES);
+    const kept = chosen([...byHash.values()], BOOT_BYTES, MAX_PACK_BYTES);
 
     // A version of its own each time, also for the same modules: nobody else names it, so it
     // can go when this update loses, and when it is old
@@ -190,13 +232,14 @@ export async function updatePack(bucket: R2Bucket, key: string, report: JitRepor
     const at = Date.now();
     const before = [...(head?.superseded ?? []), ...(head && head.version !== NO_PACK ? [{ version: head.version, at }] : [])];
     const superseded = before.filter((old) => at - old.at < VERSION_KEPT_MS);
-    const selection = (await sha256(loadedUnits(kept).map((unit) => unit.hash).join())).slice(0, 32);
-    const pointer: Newest = { version, selection, superseded };
+    const selection = async (of: Phase) => (await sha256(loadedUnits(kept, of).map((unit) => unit.hash).join())).slice(0, 32);
+    const selections = { boot: await selection("boot"), run: await selection("run") };
+    const pointer: Newest = { version, selections, superseded };
     const onlyIf = head ? { etagMatches: head.etag } : new Headers({ "If-None-Match": "*" });
     if (await bucket.put(newestKey(key), JSON.stringify(pointer), { onlyIf })) {
       const gone = before.filter((old) => !superseded.includes(old));
       if (gone.length > 0) await bucket.delete(gone.map((old) => versionKey(key, old.version)));
-      return { version, selection };
+      return { version, selections };
     }
     await bucket.delete(versionKey(key, version));
   }
@@ -204,21 +247,17 @@ export async function updatePack(bucket: R2Bucket, key: string, report: JitRepor
 }
 
 /** The modules of a pack as modules of the engine: ./jit-modules.js and what it imports. */
-/** The modules of a pack that an engine loads: the ones that are worth most, as many as fit. */
-function loadedUnits(units: Pack["units"]): Pack["units"] {
-  let bytes = 0;
+/** The modules of a pack that an engine loads in a phase, as many as fit. */
+function loadedUnits<Unit extends IndexEntry>(units: Unit[], phase: Phase): Unit[] {
   // In one order: the loader is to get the same code for a version every time
-  return units
-    .toSorted(byWorth)
-    .filter((unit) => (bytes += unit.length) <= LOADED_BYTES)
-    .sort((a, b) => (a.hash < b.hash ? -1 : 1));
+  return chosen(units, phase === "boot" ? BOOT_BYTES : 0, LOADED_BYTES).sort((a, b) => (a.hash < b.hash ? -1 : 1));
 }
 
-export function packModules(pack: Pack): Record<string, WorkerLoaderModule> {
+export function packModules(pack: Pack, phase: Phase): Record<string, WorkerLoaderModule> {
   const modules: Record<string, WorkerLoaderModule> = {};
   const imports: string[] = [];
   const entries: string[] = [];
-  const units = loadedUnits(pack.units);
+  const units = loadedUnits(pack.units, phase);
 
   units.forEach((unit, i) => {
     modules[`jit/${unit.hash}.wasm`] = { wasm: unit.code };

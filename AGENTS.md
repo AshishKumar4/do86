@@ -56,7 +56,11 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
   facts), so a pack ranks them: Stratum says how many instructions were interpreted in a page
   before its module was generated, the pack adds that to the module's `work`, and halves the
   work of a module that a machine neither ran nor missed since its last report. The modules
-  with the most work per byte are loaded.
+  with the most work per byte are loaded. A machine in its first 15 minutes of guest time gets
+  2 of its 4 MiB from a second ranking, `boot`, that does not fade (`Phase`): a boot runs the
+  same code every time and runs it once, so the first ranking forgets it. A pack is keyed by
+  the media of the machine, not by the build of the emulator: a module is used only where the
+  JIT generates the same bytes again.
 - **Snapshots** (`src/engine/snapshot.ts`): the checkpoint of a booted machine in R2. A new machine
   of the same catalog system (`Stored.os`) with no checkpoint of its own copies it and continues
   from there. Each publication is a revision of its own; the manifest names the current one.
@@ -120,6 +124,14 @@ Do not assume platform behaviour. These were measured; measure again before you 
   was generated last", 70 to 98 modules got 0, 11 and 79 hits in three generations: code of a
   boot runs once. Hence the ranking by interpreted work (see JIT above), which favours the code
   that runs all the time over the code of the moment.
+- **Compiled code is ten times as fast as interpreted.** An OpenBSD boot under Node: 77 million
+  instructions per second interpreted, 825 with the JIT. Staging interprets at about the same
+  speed, so the platform adds little. What a machine can do depends on how much of its time it
+  spends in compiled code. A cold FreeBSD boot with work-ranked packs: 93 %, 90 %, 41 %, 92 %
+  and 4 % interpreted in its five engine generations, login after six minutes.
+- **A read from R2 fails now and then** ("We encountered an internal error. Please try again.
+  (10001)"). One such answer ended a machine in the middle of its boot. Reads of images and
+  snapshots are tried four times (`retried` in `src/engine/media.ts`).
 - **New code runs interpreted until the engine is loaded again.** A cold boot of a desktop Linux
   executes new code all the time and runs at 30 to 70 million instructions per second. A machine
   from a snapshot starts with the JIT modules of the boot before it.

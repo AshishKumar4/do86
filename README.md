@@ -13,20 +13,19 @@ The emulator is [Stratum](https://github.com/AshishKumar4/stratum), my fork of
 
 ## What a machine has
 
-- A 32-bit x86 processor with up to 8 cores, executed one at a time.
-- Up to 3.5 GB of memory. 64 MB of it are in the Durable Object at a time. The rest is paged from
-  and to its SQLite database in pieces of 64 KiB.
-- A floppy, a CD-ROM, an IDE disk and a SATA disk. An image is read from where it is as the guest
-  reads it: an R2 bucket, any HTTPS server with range requests, or the split images of the v86
-  image host. What the guest writes stays in the database. The image is never changed.
-- VGA and SVGA graphics, a PS/2 keyboard and mouse, a serial port.
-- A network card. DHCP, DNS and ping are answered by the machine's own network. HTTP goes out
-  through `fetch`, every other TCP connection through a socket of the Worker. There is no UDP
-  to the outside.
-- Checkpoints. Memory, devices and disks are saved together about once a minute, and when
-  nobody is connected. A machine that Cloudflare evicts continues from its last checkpoint.
-- Snapshots. A system that has booted once can be published. A new machine of that system
-  continues from there, a few seconds after you start it, where booting takes minutes.
+- A 32-bit x86 CPU with up to 8 cores (emulated one at a time).
+- Up to 3.5 GB of memory. 64 MB stays in the Durable Object; the rest is paged to its SQLite
+  database, 4 KiB at a time.
+- A floppy, a CD-ROM, an IDE disk and a SATA disk. Images are read on demand from R2, from any
+  HTTPS server with range requests, or from the v86 image host. Writes go to the database; the
+  image is never modified.
+- VGA and SVGA graphics, PS/2 keyboard and mouse, a serial port.
+- A network card. DHCP, DNS and ping are answered locally. HTTP goes out through `fetch`, other
+  TCP through Worker sockets. No outbound UDP.
+- Checkpoints. Memory, devices and disks are saved together every 5 to 60 s. If Cloudflare
+  evicts the machine, it resumes from the last checkpoint.
+- Snapshots. A booted system can be published. New machines of that system start from the
+  snapshot in seconds instead of booting for minutes.
 
 ## How it works
 
@@ -38,36 +37,30 @@ browser ── WebSocket ──▶ Worker ──▶ Durable Object (one per mach
                                       emulator + SQLite: memory, disks, checkpoints
 ```
 
-**The engine is loaded code.** A Worker cannot compile WebAssembly while it runs, and the JIT of
-the emulator produces WebAssembly. So the Durable Object loads the emulator as a
+**The engine is loaded code.** Workers cannot compile WebAssembly at run time, but the
+emulator's JIT produces WebAssembly. So the Durable Object loads the emulator as a
 [facet](https://developers.cloudflare.com/dynamic-workers/usage/durable-object-facets/) through
-the Worker Loader, together with the modules that the JIT generated in earlier runs. The JIT
-generates the same module for the same code again and finds it by its hash. Modules that it
-does not find are collected, and the engine is loaded again with them: the machine is saved,
-its Durable Object starts again with the new modules, and the machine continues. That takes a
-second or two, waits for a moment in which you do not type, and leaves the screen as it is.
-Machines that boot the same images share their modules.
+the Worker Loader, together with JIT modules from earlier runs. The JIT generates the same
+module for the same code and finds it by hash. Missing modules are collected, ranked by how
+much interpreted work they would have saved, and the best 4 MB are loaded the next time the
+engine restarts. A restart takes 2 to 4 s and keeps the screen. Machines that boot the same
+images share their modules.
 
-**The engine has no clock.** In a facet the time stands still while code runs. The Durable
-Object that owns the machine waits while the engine computes, so it knows the time. It calls the
-engine once for every turn of the guest, about 8 ms of execution, and tells it the time with
-each call. Within a turn the clock of the guest follows the instructions that it executes, at
-the speed that the calls show. A machine that is not called stands still.
+**The engine has no clock.** Inside a facet, time stands still while code runs. The Durable
+Object calls the engine once per turn (about 8 ms of guest execution) and passes the real time
+with each call. Within a turn, guest time follows the instructions executed.
 
-**Storage is one table of 64 KiB blocks** with two rows per block. A write never touches the row
-of the last checkpoint, and a checkpoint is one small write that makes all blocks since the
-last one count. After a crash the machine has its memory, its devices and its disks from the
-same moment.
+**Storage is one table of 64 KiB blocks** with two rows per block. Writes never touch the row
+of the last checkpoint, and a checkpoint is one small write that commits everything since the
+previous one. After a crash, memory, devices and disks are all from the same moment.
 
-**A checkpoint does not stop the machine for long.** Most of the memory that changed is written
-while the machine runs. Then it stands still for the rest and for the devices.
+**Checkpoints barely pause the machine.** Most changed memory is written while the machine
+runs. It only stops for the remainder and the device state.
 
-**A snapshot is a checkpoint in the bucket.** It holds the memory, the device state and the disk
-blocks that the guest wrote, in parts of 4 MB under a revision of its own. A new machine copies
-the parts into its database and commits them as its first checkpoint.
+**A snapshot is a checkpoint in the bucket**: memory, device state and the disk blocks the guest
+wrote, in 4 MB parts. A new machine copies the parts into its database as its first checkpoint.
 
-**The screen** is compared with what the browsers have, in tiles, and only the tiles that
-changed are sent.
+**The screen** is diffed in tiles against what the browsers have; only changed tiles are sent.
 
 ## Systems
 

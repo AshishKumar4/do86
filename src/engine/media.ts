@@ -18,6 +18,31 @@ export type Decompress = (decompressedSize: number, compressed: Uint8Array) => A
  */
 const PAST_THE_CACHE: RequestInit = { cache: "no-store" };
 
+/**
+ * A read that fails is tried again this many times in all, after 0.3, 0.6 and 1.2 s. The bucket
+ * and the image hosts fail now and then: one "We encountered an internal error. Please try
+ * again. (10001)" of R2 ended a machine in the middle of its boot (2026-12-01).
+ */
+const READ_ATTEMPTS = 4;
+const RETRY_MS = 300;
+
+/** An answer that asking again does not change. */
+class Refused extends Error {}
+
+export async function retried<T>(read: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await read();
+    } catch (error) {
+      if (error instanceof Refused || attempt === READ_ATTEMPTS) throw error;
+      await scheduler.wait(RETRY_MS * 2 ** (attempt - 1));
+    }
+  }
+}
+
+/** A status that says the server could not answer now. */
+const mayRecover = (status: number) => status === 429 || status >= 500;
+
 /** The largest piece of an image that is read in one request. */
 export const MAX_READ_BYTES = 4 * 1024 * 1024;
 /** The largest image that is loaded into memory as a whole: a kernel or its initial ramdisk. */
@@ -35,7 +60,7 @@ export class Media {
   /** The size of an image in bytes. Asked once. */
   size(source: MediaSource): Promise<number> {
     let size = this.sizes.get(source);
-    if (!size) this.sizes.set(source, (size = this.askSize(source)));
+    if (!size) this.sizes.set(source, (size = retried(() => this.askSize(source))));
     return size;
   }
 
@@ -48,7 +73,8 @@ export class Media {
         await response.body?.cancel();
         const total = response.headers.get("Content-Range")?.split("/")[1];
         if (response.status !== 206 || total === undefined || !/^\d+$/.test(total)) {
-          throw new Error(`${source.url} does not answer range requests (status ${response.status})`);
+          const message = `${source.url} does not answer range requests (status ${response.status})`;
+          throw mayRecover(response.status) ? new Error(message) : new Refused(message);
         }
         return Number(total);
       }
@@ -84,7 +110,7 @@ export class Media {
    * anything else is an error: its bytes would be kept as the content of the image.
    */
   async read(source: MediaSource, offset: number, length: number): Promise<Uint8Array> {
-    const data = await this.fetch(source, offset, length);
+    const data = await retried(() => this.fetch(source, offset, length));
     const expected = Math.min(length, Math.max(0, (await this.size(source)) - offset));
     if (data.length !== expected) {
       throw new Error(`Read ${data.length} bytes of an image at ${offset} where ${expected} were expected`);
@@ -102,19 +128,20 @@ export class Media {
         const range = response.headers.get("Content-Range") ?? "";
         if (response.status !== 206 || !range.startsWith(`bytes ${offset}-`)) {
           await response.body?.cancel();
-          throw new Error(`${source.url}: status ${response.status}, range "${range}" for bytes from ${offset}`);
+          const message = `${source.url}: status ${response.status}, range "${range}" for bytes from ${offset}`;
+          throw mayRecover(response.status) ? new Error(message) : new Refused(message);
         }
         return new Uint8Array(await response.arrayBuffer());
       }
       case "parts": {
         if (offset % source.partSize !== 0 || length !== source.partSize) {
-          throw new Error("A split image is read one part at a time");
+          throw new Refused("A split image is read one part at a time");
         }
         const url = `${source.base}${offset}-${offset + source.partSize}${source.extension}`;
         const response = await fetch(url);
         if (!response.ok) {
           await response.body?.cancel();
-          throw new Error(`${url}: status ${response.status}`);
+          throw mayRecover(response.status) ? new Error(`${url}: status ${response.status}`) : new Refused(`${url}: status ${response.status}`);
         }
         let part = new Uint8Array(await response.arrayBuffer());
         if (source.extension.endsWith(".zst")) {
