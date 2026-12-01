@@ -13011,7 +13011,7 @@ function FileNotFoundError(message) {
   this.message = message || "File not found";
 }
 FileNotFoundError.prototype = Error.prototype;
-typeof module < "u" && typeof module.exports < "u" ? module.exports.V86 = V86 : typeof window < "u" ? window.V86 = V86 : typeof importScripts == "function" && (self.V86 = V86);
+typeof module < "u" && typeof module.exports < "u" ? (module.exports.V86 = V86, module.exports.STATE_VERSION = STATE_VERSION) : typeof window < "u" ? window.V86 = V86 : typeof importScripts == "function" && (self.V86 = V86);
 export {
   FetchNetworkAdapter,
   STATE_VERSION,

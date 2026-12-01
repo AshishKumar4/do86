@@ -15,12 +15,13 @@ const MS_PER_INSTRUCTION_MAX = 1e-3;
 /** The rate is measured over at least this much time in which the guest executed. */
 const MEASURED_MS = 20;
 /**
- * How much work the cpu is given for one run follows the measured rate, within these bounds:
- * code and devices differ a lot in what a unit of work costs, and the first run after the guest
- * changes from fast code to slow is long.
+ * How much work the cpu is given follows the measured rate, within these bounds: code and
+ * devices differ a lot in what a unit of work costs, and the engine cannot tell how long a run
+ * took. The first turn after the guest changes from fast code to slow is long: at most this
+ * much work at the speed of the slow code.
  */
 const RUN_WORK_MIN = 2_000;
-const RUN_WORK_MAX = 8_000_000;
+const TURN_WORK_MAX = 6_000_000;
 /** The clock is never behind the real time that it was last told, and never further ahead than this. */
 const MAX_AHEAD_MS = 90;
 /**
@@ -56,9 +57,13 @@ export class Clock {
   /** For the rate: what the guest executed, and for how long, since the rate was last measured. */
   private workMeasured = 0;
   private busyMeasuredMs = 0;
-  /** Since the clock was last told the time: what the guest executed, and how long the engine waited. */
+  /**
+   * Since the clock was last told the time: what the guest executed, how long the engine waited
+   * for its storage, and how long the guest slept by the timers of the engine.
+   */
   private workThisWindow = 0;
   private waitedMs = 0;
+  private sleptMs = 0;
   /** Something happened since then that was neither (see interrupted). */
   private windowInterrupted = false;
 
@@ -77,7 +82,7 @@ export class Clock {
 
   /** The work that the cpu does in `ms`, at the rate that was measured. */
   workIn(ms: number): number {
-    return Math.round(Math.min(Math.max(ms / this.msPerInstruction, RUN_WORK_MIN), RUN_WORK_MAX));
+    return Math.round(Math.min(Math.max(ms / this.msPerInstruction, RUN_WORK_MIN), TURN_WORK_MAX));
   }
 
   /** The guest starts to execute. */
@@ -98,9 +103,23 @@ export class Clock {
     return work;
   }
 
-  /** The engine waited this long, by its own clock: the guest slept, and time passed without it. */
+  /** The engine waited this long for its storage, which its clock measures: time passed without the guest. */
   waited(ms: number): void {
     this.waitedMs += ms;
+    this.pass(ms);
+  }
+
+  /**
+   * The guest slept until a timer of the engine of `ms`. Such a timer fires early in real time,
+   * by an amount that the engine cannot know (50 ms took 40, and 23 beside a running guest). So
+   * a window with a sleep in it says nothing about the speed of the guest.
+   */
+  slept(ms: number): void {
+    this.sleptMs += ms;
+    this.pass(ms);
+  }
+
+  private pass(ms: number): void {
     this.virtual = Math.min(this.virtual + ms, Math.max(this.virtual, this.real + MAX_AHEAD_MS));
   }
 
@@ -129,18 +148,19 @@ export class Clock {
     const passed = real - this.real;
     if (passed <= 0) return;
     // What is more than a turn and the sleep of the guest is a stall: the clock leaves it out
-    const stalledMs = Math.max(0, passed - this.waitedMs - STALL_MS);
+    const idleMs = this.waitedMs + this.sleptMs;
+    const stalledMs = Math.max(0, passed - idleMs - STALL_MS);
     this.origin += stalledMs;
     const elapsed = passed - stalledMs;
     real -= stalledMs;
 
     if (!this.windowInterrupted && stalledMs === 0) {
       // What the engine did not wait, it computed
-      const busy = Math.max(0, elapsed - this.waitedMs);
+      const busy = Math.max(0, elapsed - idleMs);
       this.busyShare += (busy / elapsed - this.busyShare) / 8;
 
       // The times are whole milliseconds: the rate is taken over many windows
-      if (this.workThisWindow > 0) {
+      if (this.workThisWindow > 0 && this.sleptMs === 0) {
         this.workMeasured += this.workThisWindow;
         this.busyMeasuredMs += busy;
       }
@@ -154,6 +174,7 @@ export class Clock {
     this.real = real;
     this.workThisWindow = 0;
     this.waitedMs = 0;
+    this.sleptMs = 0;
     this.windowInterrupted = false;
 
     this.virtual = Math.max(this.virtual, real);

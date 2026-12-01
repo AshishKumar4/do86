@@ -124,7 +124,10 @@ export class MachineDO extends DurableObject<Env> {
   private saveMs = 0;
   /** Since when nobody is connected, or null if somebody is. */
   private unattendedSince: number | null = null;
-  /** Since when the engine waits to be loaded again with new JIT modules, or null if it does not. */
+  /**
+   * Since when the engine waits to be loaded again with new JIT modules, or null if it does not.
+   * It waits for the user to stop typing, but not for long, and not at all since ever.
+   */
   private reloadWantedSince: number | null = null;
   /** The JIT modules of the engine are collected when it has interpreted this much that it had a module generated for. */
   private collectAfter = Infinity;
@@ -223,7 +226,18 @@ export class MachineDO extends DurableObject<Env> {
           return this.started();
         case "optimize":
           await this.collectJit(stored);
-          if (await this.gains()) await this.reload();
+          if (!(await this.gains())) break;
+          if (this.running) {
+            // The alarm loads the engine again (`tend`), in a slice that begins now. That
+            // restarts this object, and the one who asked here still waits for an answer: now
+            // and then he got an error page of the platform instead
+            this.reloadWantedSince = Number.NEGATIVE_INFINITY;
+            this.clockRun++;
+            await this.ctx.storage.setAlarm(Date.now());
+          } else {
+            // Nothing runs: the next connection loads the engine with the newest modules
+            await this.sleep(stored);
+          }
       }
     });
   }
@@ -578,15 +592,12 @@ export class MachineDO extends DurableObject<Env> {
     this.restart("new JIT modules");
   }
 
-  /**
-   * Start this object again, once the invocation that asks for it has answered. The next
-   * connection finds a new object, which reads the pack anew.
-   */
+  /** Start this object again. The next connection finds a new object, which reads the pack anew. */
   private restart(why: string): void {
     this.note([`restarting: ${why}`]);
     this.restarting = true;
-    // An answer leaves this object only when what was written is stored: aborting before that
-    // took the answer with it (a caller of `optimize` got an error page)
+    // What was written is stored first. Nobody waits for an answer of the invocation that
+    // comes here: it ends with the object
     const abort = () => setTimeout(() => this.ctx.abort(`do86 restarts the machine's object: ${why}`), 0);
     void this.ctx.storage.sync().then(abort, abort);
   }

@@ -10,9 +10,9 @@ declare module "*/manifest.json" {
   /** Changes when the engine or the emulator does. */
   export const id: string;
   /**
-   * How a snapshot is written: the version of the state that the emulator saves, and the form of
-   * guest RAM in the store. A snapshot is of use to every engine with the same format, whatever
-   * build of the emulator it has.
+   * How a snapshot is written: the version of the state that the emulator saves, the form of
+   * guest RAM in the store, and the BIOS files. A snapshot is of use to every engine with the
+   * same format, whatever build of the emulator it has.
    */
   export const snapshotFormat: string;
 }

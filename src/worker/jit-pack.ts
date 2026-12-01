@@ -90,7 +90,8 @@ async function sha256(data: Uint8Array | string): Promise<string> {
  * emulator: a module is used only where the JIT generates its very bytes again. That it does
  * from build to build is a property of Stratum (everything that generated code refers to has a
  * fixed address, see global_pointers.rs). When a build does generate other code, its modules
- * replace the old ones as machines report them (see `source`).
+ * take over the worth of the old ones as machines report them, and the old ones fade (see
+ * `source`).
  */
 export async function packKey(spec: MachineSpec): Promise<string> {
   const media = [spec.floppy, spec.cdrom, spec.disk, spec.sata, spec.kernel];
@@ -175,7 +176,11 @@ export async function readPack(bucket: R2Bucket, key: string, version: string, l
  */
 const UNNEEDED = 0.5;
 
-/** What a module was generated from: the page (its key) and the entry points into it. */
+/**
+ * What a module was generated from: the page (its key) and the entry points into it. The
+ * emulator generates one module from that, except that a branch into another mapping of the same
+ * page is part of the module only while that mapping exists.
+ */
 function source(unit: Pick<IndexEntry, "keyLow" | "keyHigh" | "entryPoints">): string {
   return `${unit.keyHigh}:${unit.keyLow}:${unit.entryPoints.join()}`;
 }
@@ -220,28 +225,27 @@ export async function updatePack(bucket: R2Bucket, key: string, report: JitRepor
     const head = await readNewest(bucket, key);
     const pack = (await readPack(bucket, key, head?.version ?? NO_PACK, later)) ?? { units: [] };
     const byHash = new Map(pack.units.map((unit) => [unit.hash, unit]));
-    const bySource = new Map(pack.units.map((unit) => [source(unit), unit]));
+    const bySource = Map.groupBy(pack.units, source);
 
     for (const { unit, hash } of hashed) {
       if (byHash.has(hash)) continue;
-      // The emulator generates one module from a page and its entry points. Another module
-      // from the same is of a build that generated other code, and matches nothing any more:
-      // the new one takes its place and what it was worth
-      const stale = bySource.get(source(unit));
-      if (stale) byHash.delete(stale.hash);
+      // It begins with what the modules from the same source are worth: after a build of the
+      // emulator that generates other code, the ranking of a pack is not lost
+      const siblings = bySource.get(source(unit)) ?? [];
       const fresh = {
         hash,
         keyLow: unit.keyLow,
         keyHigh: unit.keyHigh,
         entryPoints: unit.entryPoints,
         length: unit.code.length,
-        work: stale?.work ?? 0,
-        boot: stale?.boot ?? 0,
+        work: Math.max(0, ...siblings.map((sibling) => sibling.work)),
+        boot: Math.max(0, ...siblings.map((sibling) => sibling.boot)),
         code: unit.code,
       };
       byHash.set(hash, fresh);
-      bySource.set(source(fresh), fresh);
+      bySource.set(source(fresh), [...siblings, fresh]);
     }
+    const needed = (unit: IndexEntry) => used.has(unit.hash) || interpreted.has(unit.hash);
     for (const unit of byHash.values()) {
       const missed = interpreted.get(unit.hash);
       if (missed === undefined) {
@@ -250,6 +254,13 @@ export async function updatePack(bucket: R2Bucket, key: string, report: JitRepor
       }
       unit.work += missed.instructions;
       if (phase === "boot") unit.boot = Math.max(unit.boot, missed.total);
+    }
+    // The machine needed one module from a source and not the others from it: those are of a
+    // build that generated other code, or of another mapping of the page. To a boot they are
+    // worth half of what they were. One of another mapping is missed again by its machines
+    for (const siblings of bySource.values()) {
+      if (siblings.length < 2 || !siblings.some(needed)) continue;
+      for (const unit of siblings) if (!needed(unit)) unit.boot *= UNNEEDED;
     }
 
     const kept = chosen([...byHash.values()], BOOT_BYTES, MAX_PACK_BYTES);

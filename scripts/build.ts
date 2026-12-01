@@ -41,7 +41,8 @@ await Bun.write(
   `${engine}/manifest.json`,
   JSON.stringify({
     id: await digest(["engine.txt", "v86.bin", "seabios.bin", "vgabios.bin"].map((file) => `${engine}/${file}`)),
-    snapshotFormat: `state${STATE_VERSION}-ram${RAM_FORMAT}`,
+    // A snapshot has the BIOS of its machine in guest RAM, and the ROMs read the files of the engine
+    snapshotFormat: `state${STATE_VERSION}-ram${RAM_FORMAT}-bios${await digest(["seabios.bin", "vgabios.bin"].map((file) => `${engine}/${file}`))}`,
   }),
 );
 

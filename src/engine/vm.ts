@@ -394,7 +394,9 @@ export class Machine {
     }
     this.clock.sync(realNow);
 
-    for (let spentMs = 0; spentMs < TURN_MS; ) {
+    // The engine cannot tell how long a run took: the work of a turn is bounded as a whole
+    let workLeft = this.clock.workIn(TURN_MS);
+    for (let spentMs = 0; spentMs < TURN_MS && workLeft > 0; ) {
       this.pressKey();
       const keyMs = this.keys.length > 0 ? this.keyDueAt - this.clock.now() : Infinity;
       const idleMs = Math.min(this.idleUntil - this.clock.now(), keyMs);
@@ -405,13 +407,14 @@ export class Machine {
         await this.sleep(Math.min(Math.max(Math.ceil(idleMs), IDLE_MS_MIN), Math.ceil(longest)));
         if (this.stands()) return;
         const sleptMs = performance.now() - before;
-        this.clock.waited(sleptMs);
+        this.clock.slept(sleptMs);
         spentMs += Math.max(sleptMs, IDLE_MS_MIN);
         continue;
       }
 
       if (!this.resume) return;
-      const work = this.execute(this.resume, this.clock.workIn(TURN_MS - spentMs));
+      const work = this.execute(this.resume, Math.min(workLeft, this.clock.workIn(TURN_MS - spentMs)));
+      workLeft -= work;
       spentMs += Math.max(work * this.clock.msPerInstruction, RUN_MS_MIN);
       if (this.stands()) return;
 

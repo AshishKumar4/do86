@@ -65,17 +65,19 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
   that generated code refers to has a fixed address (`global_pointers.rs`). Until 2026-12-01
   the TLB was a static, its address was in every module, and each build of Stratum made every
   stored module useless, with no sign of it except cold boots that ran interpreted (0 hits
-  with 4 MiB of modules loaded). When a build does generate other code, a new module replaces
-  the stored one from the same page and entry points and takes over its `work` and `boot`
-  (`source` in `jit-pack.ts`).
+  with 4 MiB of modules loaded). When a build does generate other code, a new module begins
+  with the `work` and `boot` of the stored ones from the same page and entry points, and they
+  lose half of their `boot` with every report of a machine that needed it and not them (`source`
+  in `jit-pack.ts`). Nothing is deleted for it: a page that is mapped twice can have two modules
+  from one source.
 - **Snapshots** (`src/engine/snapshot.ts`): the checkpoint of a booted machine in R2. A new machine
   of the same catalog system (`Stored.os`) with no checkpoint of its own copies it and continues
   from there. Each publication is a revision of its own; the manifest names the current one.
   `POST /api/machines/<id>/publish` with the admin token publishes; `e2e.ts --publish` does it for
   every system that boots.
 - **What survives a deploy** (`dist/engine/manifest.json`): `id` changes with any engine change
-  and is in the Worker Loader key. `snapshotFormat` is Stratum's `STATE_VERSION` and the form
-  of guest RAM in the store; snapshots are keyed by it. JIT packs are keyed by the media of the
+  and is in the Worker Loader key. `snapshotFormat` is Stratum's `STATE_VERSION`, the form of
+  guest RAM in the store and a digest of the BIOS files; snapshots are keyed by it. JIT packs are keyed by the media of the
   machine. So snapshots and compiled code outlive every deploy and every build of Stratum
   that does not change the saved state or the generated code.
 - **Checkpoints** write most changed memory while the machine runs and stop it only for the rest
@@ -254,7 +256,7 @@ Do not assume platform behaviour. These were measured; measure again before you 
   SliTaz. Slax, antiX and Lubuntu reach their desktops after about 30 minutes; from their
   snapshots in 25 to 85 s. A snapshot is published with `--publish` of `scripts/e2e.ts` or
   `POST /api/machines/<id>/publish`. A snapshot belongs to a format (`snapshotFormat`: Stratum's
-  `STATE_VERSION` and the form of guest RAM in the store), not to a build: a change of Stratum
+  `STATE_VERSION`, the form of guest RAM in the store and the BIOS files), not to a build: a change of Stratum
   that leaves the saved state alone keeps every snapshot. Whoever changes what `save_state`
   writes raises `STATE_VERSION` in Stratum, and then all of them have to be published again.
 - **A machine is reset once when it begins to work hard** (see Platform facts), and it goes back
