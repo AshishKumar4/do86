@@ -136,7 +136,7 @@ Do not assume platform behaviour. These were measured; measure again before you 
   once per data centre, not once per machine.
 - **A read from R2 fails now and then** ("We encountered an internal error. Please try again.
   (10001)"). One such answer ended a machine in the middle of its boot. Reads of images and
-  snapshots are tried four times (`retried` in `src/engine/media.ts`).
+  snapshots are tried four times (`retried` in `src/shared/retry.ts`).
 - **New code runs interpreted until the engine is loaded again.** A cold boot of a desktop Linux
   executes new code all the time and runs at 30 to 70 million instructions per second. A machine
   from a snapshot starts with the JIT modules of the boot before it.

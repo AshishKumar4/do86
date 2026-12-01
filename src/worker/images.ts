@@ -6,6 +6,7 @@ import { z } from "zod";
 import type { ImageBucket } from "../engine/media";
 import type { SnapshotBucket, SnapshotManifest } from "../engine/snapshot";
 import type { Env } from "./env";
+import { retried } from "../shared/retry";
 import { readUnchanging } from "./unchanging";
 
 const PREFIX = "images/";
@@ -36,8 +37,10 @@ function snapshotPartKey(emulator: string, name: string, revision: string, index
 
 /** The manifest of the snapshot that was published last, or null if there is none that reads as one. */
 export async function readSnapshotManifest(bucket: R2Bucket, emulator: string, name: string): Promise<SnapshotManifest | null> {
-  const object = await bucket.get(snapshotManifestKey(emulator, name));
-  const manifest = object ? manifestSchema.safeParse(await object.json().catch(() => null)) : null;
+  const manifest = await retried(async () => {
+    const object = await bucket.get(snapshotManifestKey(emulator, name));
+    return object ? manifestSchema.safeParse(await object.json().catch(() => null)) : null;
+  });
   return manifest?.success ? manifest.data : null;
 }
 
@@ -63,7 +66,7 @@ export class Images extends WorkerEntrypoint<Env, { emulator: string }> implemen
   }
 
   async size(key: string): Promise<number> {
-    const object = key.startsWith(PREFIX) ? await this.env.BUCKET.head(key) : null;
+    const object = key.startsWith(PREFIX) ? await retried(() => this.env.BUCKET.head(key)) : null;
     if (!object) throw new Error(`There is no image ${key}`);
     return object.size;
   }

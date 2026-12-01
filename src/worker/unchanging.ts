@@ -2,6 +2,8 @@
 // JIT pack. Every machine of a kind reads the same ones, so they are read through the cache of
 // the data centre. The bucket is asked only for what no machine here has read before.
 
+import { retried } from "../shared/retry";
+
 /** A name for the cache. Nothing answers at it. */
 const CACHE_ORIGIN = "https://bucket.do86.internal/";
 const FOREVER = "public, max-age=31536000, immutable";
@@ -21,9 +23,8 @@ export async function readUnchanging(
   const cached = await caches.default.match(url);
   if (cached) return cached.arrayBuffer();
 
-  const object = await bucket.get(key, range ? { range } : undefined);
-  if (!object) return null;
-  const data = await object.arrayBuffer();
+  const data = await retried(async () => (await bucket.get(key, range ? { range } : undefined))?.arrayBuffer());
+  if (!data) return null;
   // A copy: the caller may hand its buffer on before the cache has read this one
   later(caches.default.put(url, new Response(data.slice(0), { headers: { "Cache-Control": FOREVER } })));
   return data;

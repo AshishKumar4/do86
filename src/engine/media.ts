@@ -2,6 +2,7 @@
 // worker that loaded this engine), HTTP servers, and the split images of the v86 image host.
 
 import type { MediaSource } from "../shared/catalog";
+import { Refused, retried } from "../shared/retry";
 
 /** The binding to the bucket of images, implemented by the worker (src/worker/images.ts). */
 export interface ImageBucket {
@@ -17,28 +18,6 @@ export type Decompress = (decompressedSize: number, compressed: Uint8Array) => A
  * request from outside Cloudflare got the range (measured 2026-11-30).
  */
 const PAST_THE_CACHE: RequestInit = { cache: "no-store" };
-
-/**
- * A read that fails is tried again this many times in all, after 0.3, 0.6 and 1.2 s. The bucket
- * and the image hosts fail now and then: one "We encountered an internal error. Please try
- * again. (10001)" of R2 ended a machine in the middle of its boot (2026-12-01).
- */
-const READ_ATTEMPTS = 4;
-const RETRY_MS = 300;
-
-/** An answer that asking again does not change. */
-class Refused extends Error {}
-
-export async function retried<T>(read: () => Promise<T>): Promise<T> {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return await read();
-    } catch (error) {
-      if (error instanceof Refused || attempt === READ_ATTEMPTS) throw error;
-      await scheduler.wait(RETRY_MS * 2 ** (attempt - 1));
-    }
-  }
-}
 
 /** A status that says the server could not answer now. */
 const mayRecover = (status: number) => status === 429 || status >= 500;

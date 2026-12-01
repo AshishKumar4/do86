@@ -10,6 +10,7 @@
 
 import { z } from "zod";
 import type { JitReport } from "../engine";
+import { retried } from "../shared/retry";
 import { readUnchanging } from "./unchanging";
 import type { MachineSpec } from "../shared/catalog";
 
@@ -106,8 +107,10 @@ const newest = z.object({
 type Newest = z.infer<typeof newest>;
 
 async function readNewest(bucket: R2Bucket, key: string): Promise<(Newest & { etag: string }) | null> {
-  const object = await bucket.get(newestKey(key));
-  return object ? { ...newest.parse(await object.json()), etag: object.etag } : null;
+  return retried(async () => {
+    const object = await bucket.get(newestKey(key));
+    return object ? { ...newest.parse(await object.json()), etag: object.etag } : null;
+  });
 }
 
 // The object: the length of the index as 4 bytes, the index as JSON, the code of all units
@@ -140,7 +143,8 @@ function encode(units: Pack["units"]): Uint8Array<ArrayBuffer> {
 /** The newest version of the pack that is in the bucket. */
 export async function newestVersion(bucket: R2Bucket, key: string): Promise<PackVersion> {
   const head = await readNewest(bucket, key);
-  if (!head || head.version === NO_PACK || !(await bucket.head(versionKey(key, head.version)))) return NO_VERSION;
+  if (!head || head.version === NO_PACK) return NO_VERSION;
+  if (!(await retried(() => bucket.head(versionKey(key, head.version))))) return NO_VERSION;
   return { version: head.version, selections: head.selections };
 }
 

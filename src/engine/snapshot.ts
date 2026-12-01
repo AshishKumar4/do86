@@ -9,7 +9,7 @@
 // Every publication is a revision of its own. The manifest names the revision that new machines
 // continue from, and it is replaced only when all parts of a new revision are in the bucket.
 
-import { retried } from "./media";
+import { retried } from "../shared/retry";
 import { isGroupRow } from "./ram-pages";
 import { BLOCK_SIZE, Kind, SYNC_BYTES, type BlockStore } from "./store";
 
