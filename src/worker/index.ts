@@ -77,7 +77,9 @@ async function copyImage(request: Request, env: Env, file: string): Promise<Resp
 /** The systems of the catalog that a new machine continues from a snapshot of: one of this emulator and of the machine as the catalog has it now. */
 /** The catalog systems that have a snapshot. Reading 25 manifests takes a second or two: the answer is cached for a minute. */
 async function snapshots(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-  const cached = await caches.default.match(request);
+  // Under a name of its own: the headers of a request, like Range, change what the cache answers
+  const key = new URL("/api/snapshots", request.url).href;
+  const cached = await caches.default.match(key);
   if (cached) return cached;
   const names = Object.keys(CATALOG);
   const manifests = await Promise.all(names.map((name) => readSnapshotManifest(env.BUCKET, emulator, name)));
@@ -85,7 +87,7 @@ async function snapshots(request: Request, env: Env, ctx: ExecutionContext): Pro
     names.filter((name, i) => manifests[i]?.spec === JSON.stringify(catalogSpec(name))),
     { headers: { "Cache-Control": "public, max-age=60" } },
   );
-  ctx.waitUntil(caches.default.put(request, response.clone()));
+  ctx.waitUntil(caches.default.put(key, response.clone()));
   return response;
 }
 

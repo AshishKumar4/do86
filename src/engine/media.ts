@@ -39,24 +39,26 @@ export class Media {
   /** The size of an image in bytes. Asked once. */
   size(source: MediaSource): Promise<number> {
     let size = this.sizes.get(source);
-    if (!size) this.sizes.set(source, (size = retried(() => this.askSize(source))));
+    if (!size) this.sizes.set(source, (size = this.askSize(source)));
     return size;
   }
 
   private async askSize(source: MediaSource): Promise<number> {
     switch (source.kind) {
       case "bucket":
+        // The worker reads the bucket, and asks again where that fails
         return this.bucket.size(source.key);
-      case "url": {
-        const response = await fetch(source.url, { ...PAST_THE_CACHE, headers: { Range: "bytes=0-0" } });
-        await response.body?.cancel();
-        const total = response.headers.get("Content-Range")?.split("/")[1];
-        if (response.status !== 206 || total === undefined || !/^\d+$/.test(total)) {
-          const message = `${source.url} does not answer range requests (status ${response.status})`;
-          throw mayRecover(response.status) ? new Error(message) : new Refused(message);
-        }
-        return Number(total);
-      }
+      case "url":
+        return retried(async () => {
+          const response = await fetch(source.url, { ...PAST_THE_CACHE, headers: { Range: "bytes=0-0" } });
+          await response.body?.cancel();
+          const total = response.headers.get("Content-Range")?.split("/")[1];
+          if (response.status !== 206 || total === undefined || !/^\d+$/.test(total)) {
+            const message = `${source.url} does not answer range requests (status ${response.status})`;
+            throw mayRecover(response.status) ? new Error(message) : new Refused(message);
+          }
+          return Number(total);
+        });
       case "parts":
       case "blank":
         return source.size;
@@ -89,7 +91,7 @@ export class Media {
    * anything else is an error: its bytes would be kept as the content of the image.
    */
   async read(source: MediaSource, offset: number, length: number): Promise<Uint8Array> {
-    const data = await retried(() => this.fetch(source, offset, length));
+    const data = await (source.kind === "bucket" ? this.fetch(source, offset, length) : retried(() => this.fetch(source, offset, length)));
     const expected = Math.min(length, Math.max(0, (await this.size(source)) - offset));
     if (data.length !== expected) {
       throw new Error(`Read ${data.length} bytes of an image at ${offset} where ${expected} were expected`);

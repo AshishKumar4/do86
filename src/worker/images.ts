@@ -58,7 +58,10 @@ export class Images extends WorkerEntrypoint<Env, { emulator: string }> implemen
   }
 
   async putSnapshotPart(name: string, revision: string, index: number, data: Uint8Array): Promise<void> {
-    await this.env.BUCKET.put(snapshotPartKey(this.ctx.props.emulator, name, revision, index), data);
+    // A part is written once: it is read through a cache that keeps it (see readUnchanging)
+    const key = snapshotPartKey(this.ctx.props.emulator, name, revision, index);
+    const put = await this.env.BUCKET.put(key, data, { onlyIf: new Headers({ "If-None-Match": "*" }) });
+    if (!put) throw new Error(`The snapshot ${name} has a part ${index} of the revision ${revision} already`);
   }
 
   async putSnapshotManifest(name: string, manifest: SnapshotManifest): Promise<void> {

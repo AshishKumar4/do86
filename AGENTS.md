@@ -133,7 +133,8 @@ Do not assume platform behaviour. These were measured; measure again before you 
   its own SQLite database; a block of an image is read from the bucket once per machine and
   kept. Objects that are written once (an image, a part of a snapshot, a version of a pack) are
   read through the cache of the data centre (`src/worker/unchanging.ts`), so the bucket is asked
-  once per data centre, not once per machine.
+  once per data centre, not once per machine. Nothing may change under such a key: an image
+  with other content gets another name.
 - **A read from R2 fails now and then** ("We encountered an internal error. Please try again.
   (10001)"). One such answer ended a machine in the middle of its boot. Reads of images and
   snapshots are tried four times (`retried` in `src/shared/retry.ts`).

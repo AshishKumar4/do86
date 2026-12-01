@@ -12,7 +12,8 @@ import vgabios from "../../dist/engine/vgabios.bin";
 import type { Engine, Report, SnapshotManifest } from "../engine";
 import type { MachineSpec } from "../shared/catalog";
 import type { Env } from "./env";
-import { NO_PACK, newestVersion, packKey, packModules, readPack, updatePack, type PackVersion, type Phase } from "./jit-pack";
+import { readSnapshotManifest } from "./images";
+import { NO_PACK, newestVersion, packKey, packModules, readPack, updatePack, type Phase } from "./jit-pack";
 
 const ENGINE = "engine";
 const ENGINE_COMPATIBILITY_DATE = "2026-11-01";
@@ -88,7 +89,10 @@ interface Stored {
   /** For which phase the engine got its modules from that version, and which they are (PackVersion.selections). */
   phase?: Phase;
   selection?: string;
-  /** The guest has run for BOOT_SECONDS: from the next load on, the engine gets the modules of a machine that runs. */
+  /**
+   * The guest has booted: it has run for BOOT_SECONDS, or it began from a snapshot. From the next
+   * load on, the engine gets the modules of a machine that runs. Not set before the first load.
+   */
   booted?: boolean;
   /** How many modules the JIT has generated for the machine since its engine was loaded with that version. */
   newUnits?: number;
@@ -218,7 +222,8 @@ export class MachineDO extends DurableObject<Env> {
           await engine.reset(stored.spec, stored.generation);
           return this.started();
         case "optimize":
-          if (this.gains(await this.collectJit(stored))) await this.reload(stored);
+          await this.collectJit(stored);
+          if (await this.gains()) await this.reload();
       }
     });
   }
@@ -336,15 +341,14 @@ export class MachineDO extends DurableObject<Env> {
     if (!this.running) return;
     const engine = this.engine(stored);
     const now = Date.now();
-    const unavailable = (await engine.report()).stats?.unavailableInstructions ?? 0;
+    const stats = (await engine.report()).stats;
+    if ((stats?.uptimeSeconds ?? 0) >= BOOT_SECONDS) this.haveBooted();
+    const unavailable = stats?.unavailableInstructions ?? 0;
     if (this.reloadWantedSince === null && unavailable >= this.collectAfter) {
       const reloadAfter = reloadAfterUnavailable(stored.generation);
       // The machine runs as well without the modules that are lost here
-      const newest = await this.collectJit(stored).catch((error: Error) => {
-        console.error(`Collecting JIT modules failed: ${error.message}`);
-        return null;
-      });
-      if (unavailable >= reloadAfter && this.gains(newest)) {
+      await this.collectJit(stored).catch((error: Error) => console.error(`Collecting JIT modules failed: ${error.message}`));
+      if (unavailable >= reloadAfter && (await this.gains())) {
         this.reloadWantedSince = now;
       } else {
         // Half way, the modules are in the pack for the case that the platform restarts this
@@ -359,7 +363,7 @@ export class MachineDO extends DurableObject<Env> {
     if (await quiet()) {
       await this.collectJit(stored).catch(() => {});
       // Asked again: the user may have begun to type while the modules went to the pack
-      if (await quiet()) return this.reload(stored);
+      if (await quiet()) return this.reload();
     }
     if (Date.now() - this.savedAt >= this.saveEveryMs) {
       const startedAt = Date.now();
@@ -395,7 +399,13 @@ export class MachineDO extends DurableObject<Env> {
   private async engineWorker(stored: Stored): Promise<WorkerStub> {
     const key = await packKey(stored.spec);
     // Read now: `stored` may be older than the last decision
-    const now = this.machine;
+    let now = this.machine;
+    if (now.booted === undefined) {
+      // Decided once: a machine that begins from a snapshot begins where another one had booted
+      const snapshot = now.os === null ? null : await readSnapshotManifest(this.env.BUCKET, emulator, now.os);
+      now = { ...this.machine, booted: snapshot !== null };
+      this.ctx.storage.kv.put<Stored>("machine", now);
+    }
     // The engine is loaded anew here in any case. If the machine has generated enough modules
     // since the last time, it gets the newest ones: that saves the restart that `tend` would make
     const enough = (now.newUnits ?? 0) >= OPTIMIZE_MIN_UNITS;
@@ -472,10 +482,16 @@ export class MachineDO extends DurableObject<Env> {
     if (stored) this.ctx.storage.kv.put<Stored>("machine", { ...stored, pack, selection: pack === NO_PACK ? "" : undefined, newUnits: 0 });
   }
 
-  /** An engine that is loaded with the newest version of the pack gets other modules than this one has. */
-  private gains(newest: PackVersion | null): boolean {
+  /** An engine that is loaded now gets other modules than this one has. */
+  private async gains(): Promise<boolean> {
+    const stored = this.machine;
+    const newest = await newestVersion(this.env.BUCKET, await packKey(stored.spec));
+    return newest.selections[this.phase(stored)] !== stored.selection;
+  }
+
+  private haveBooted(): void {
     const stored = this.stored;
-    return newest !== null && stored !== undefined && newest.selections[this.phase(stored)] !== stored.selection;
+    if (stored && !stored.booted) this.ctx.storage.kv.put<Stored>("machine", { ...stored, booted: true });
   }
 
   /** The phase that the machine is in. The engine has the modules of `Stored.phase` until it is loaded again. */
@@ -548,8 +564,10 @@ export class MachineDO extends DurableObject<Env> {
   }
 
   /** Save the machine and start this object again, so that the next connection loads the engine with the current pack. */
-  private async reload(stored: Stored): Promise<void> {
-    await this.unload(stored, "optimizing", "Loading compiled code. Back in a few seconds.");
+  private async reload(): Promise<void> {
+    await this.unload(this.machine, "optimizing", "Loading compiled code. Back in a few seconds.");
+    // Read now: collecting the modules has written to it
+    const stored = this.machine;
     this.ctx.storage.kv.put<Stored>("machine", {
       ...stored,
       generation: stored.generation + 1,
@@ -580,25 +598,17 @@ export class MachineDO extends DurableObject<Env> {
     await this.ctx.storage.deleteAlarm();
   }
 
-  /**
-   * Move the modules that the JIT generated from the engine to the pack. Returns the version
-   * that this made, or null if the engine had nothing for the pack.
-   */
-  private async collectJit(stored: Stored): Promise<PackVersion | null> {
-    if (!this.running) return null;
-    const engine = this.engine(stored);
-    const report = await engine.takeJit();
-    if (report.units.length + report.used.length + report.interpreted.length === 0) return null;
-    // What the guest missed in its first minutes is the code of its boot
-    const uptime = (await engine.report()).stats?.uptimeSeconds ?? 0;
-    const booted = uptime >= BOOT_SECONDS;
+  /** Move the modules that the JIT generated from the engine to the pack, with what the engine missed and used. */
+  private async collectJit(stored: Stored): Promise<void> {
+    if (!this.running) return;
+    const report = await this.engine(stored).takeJit();
+    if (report.units.length + report.used.length + report.interpreted.length === 0) return;
     const later = (work: Promise<unknown>) => this.ctx.waitUntil(work);
-    const newest = await updatePack(this.env.BUCKET, await packKey(stored.spec), report, booted ? "run" : "boot", later);
+    // What a guest misses before it has booted is the code of its boot
+    await updatePack(this.env.BUCKET, await packKey(stored.spec), report, this.phase(this.machine), later);
     const now = this.stored;
-    if (now) {
-      const newUnits = (now.newUnits ?? 0) + report.units.length;
-      this.ctx.storage.kv.put<Stored>("machine", { ...now, newUnits, booted: now.booted || booted });
+    if (now && report.units.length > 0) {
+      this.ctx.storage.kv.put<Stored>("machine", { ...now, newUnits: (now.newUnits ?? 0) + report.units.length });
     }
-    return newest;
   }
 }

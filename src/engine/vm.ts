@@ -8,7 +8,6 @@ import { Clock } from "./clock";
 import { Disk } from "./disk";
 import { Display } from "./display";
 import { Jit } from "./jit";
-import { retried } from "../shared/retry";
 import { Media, type ImageBucket } from "./media";
 import { Network } from "./network";
 import { exportSnapshot, importSnapshot, type SnapshotBucket, type SnapshotManifest } from "./snapshot";
@@ -323,7 +322,7 @@ export class Machine {
     rejected: string | undefined,
   ): Promise<Checkpoint | undefined> {
     const specText = JSON.stringify(spec);
-    const manifest = await retried(() => bucket.snapshotManifest(name));
+    const manifest = await bucket.snapshotManifest(name);
     if (manifest?.spec !== specText || manifest.format !== RAM_FORMAT || manifest.revision === rejected) return undefined;
     events.status("starting", `${spec.name}: loading snapshot`);
     await importSnapshot(store, bucket, name, manifest, (fraction) =>

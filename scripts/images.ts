@@ -15,7 +15,11 @@ const downloads = `${root}.scratch/images`;
 
 const COPY_SH = "https://i.copy.sh/";
 
-/** Where each image of the bucket comes from: a URL, a file of this repository, or its bytes. */
+/**
+ * Where each image of the bucket comes from: a URL, a file of this repository, or its bytes.
+ * An image never changes under its name: machines read it through a cache that keeps it for a
+ * year (src/worker/unchanging.ts). An image with other content gets another name.
+ */
 const ORIGINS: Record<string, string | (() => Uint8Array)> = {
   "images/kolibri.img": `${COPY_SH}kolibri.img`,
   "images/buildroot-bzimage68.bin": `${COPY_SH}buildroot-bzimage68.bin`,

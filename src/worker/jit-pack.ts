@@ -48,8 +48,8 @@ const indexEntry = z.object({
    */
   work: z.number(),
   /**
-   * The most instructions that a machine interpreted for lack of the module while it booted.
-   * It does not fade: a boot runs the same code every time, and runs it once.
+   * The most instructions that an engine interpreted for lack of the module while its machine
+   * booted. It does not fade: a boot runs the same code every time, and runs it once.
    */
   boot: z.number().default(0),
 });
@@ -107,16 +107,23 @@ const newest = z.object({
 type Newest = z.infer<typeof newest>;
 
 async function readNewest(bucket: R2Bucket, key: string): Promise<(Newest & { etag: string }) | null> {
-  return retried(async () => {
+  const read = await retried(async () => {
     const object = await bucket.get(newestKey(key));
-    return object ? { ...newest.parse(await object.json()), etag: object.etag } : null;
+    return object ? { text: await object.text(), etag: object.etag } : null;
   });
+  if (!read) return null;
+  // A pointer that an older worker wrote names nothing that this one can load. It is replaced
+  // by the next update
+  const pointer = newest.safeParse(JSON.parse(read.text));
+  return { ...(pointer.success ? pointer.data : { ...NO_VERSION, superseded: [] }), etag: read.etag };
 }
 
 // The object: the length of the index as 4 bytes, the index as JSON, the code of all units
 function decode(data: Uint8Array): Pack {
   const indexLength = new DataView(data.buffer).getUint32(0, true);
-  const index = z.array(indexEntry).parse(JSON.parse(new TextDecoder().decode(data.subarray(4, 4 + indexLength))));
+  const read = z.array(indexEntry).safeParse(JSON.parse(new TextDecoder().decode(data.subarray(4, 4 + indexLength))));
+  // A pack that an older worker wrote: nothing of it is used
+  const index = read.success ? read.data : [];
 
   let at = 4 + indexLength;
   const units = index.map((entry) => {
@@ -148,7 +155,11 @@ export async function newestVersion(bucket: R2Bucket, key: string): Promise<Pack
   return { version: head.version, selections: head.selections };
 }
 
-/** The pack of a version. Null if the version is not in the bucket any more. */
+/**
+ * The pack of a version. Null if the version is neither in the bucket nor in the cache of this
+ * data centre any more: a machine that keeps a version may load it from the cache for longer
+ * than the bucket has it, which is as good.
+ */
 export async function readPack(bucket: R2Bucket, key: string, version: string, later: Later): Promise<Pack | null> {
   if (version === NO_PACK) return { units: [] };
   const data = await readUnchanging(bucket, versionKey(key, version), later);
@@ -174,17 +185,15 @@ function byBoot(a: IndexEntry, b: IndexEntry): number {
 function chosen<Unit extends IndexEntry>(units: Unit[], bootBytes: number, bytes: number): Unit[] {
   const taken = new Set<Unit>();
   let size = 0;
-  for (const unit of units.filter((unit) => unit.boot > 0).sort(byBoot)) {
-    if (size + unit.length > bootBytes) break;
-    taken.add(unit);
-    size += unit.length;
-  }
-  for (const unit of units.toSorted(byWorth)) {
-    if (taken.has(unit)) continue;
-    if (size + unit.length > bytes) break;
-    taken.add(unit);
-    size += unit.length;
-  }
+  const take = (ranked: Unit[], limit: number) => {
+    for (const unit of ranked) {
+      if (taken.has(unit) || size + unit.length > limit) continue;
+      taken.add(unit);
+      size += unit.length;
+    }
+  };
+  if (bootBytes > 0) take(units.filter((unit) => unit.boot > 0).sort(byBoot), bootBytes);
+  take(units.toSorted(byWorth), bytes);
   return [...taken];
 }
 
@@ -198,7 +207,7 @@ export async function updatePack(bucket: R2Bucket, key: string, report: JitRepor
   const hashed = await Promise.all(report.units.map(async (unit) => ({ unit, hash: await sha256(unit.code) })));
   const used = new Set(report.used);
   // By the hash that the engine computed. It decides what a module is worth, never what it is
-  const interpreted = new Map(report.interpreted.map(({ hash, instructions }) => [hash, instructions]));
+  const interpreted = new Map(report.interpreted.map((missed) => [missed.hash, missed]));
 
   for (let attempt = 0; attempt < UPDATE_ATTEMPTS; attempt++) {
     const head = await readNewest(bucket, key);
@@ -224,8 +233,8 @@ export async function updatePack(bucket: R2Bucket, key: string, report: JitRepor
         if (!used.has(unit.hash)) unit.work *= UNNEEDED;
         continue;
       }
-      unit.work += missed;
-      if (phase === "boot") unit.boot = Math.max(unit.boot, missed);
+      unit.work += missed.instructions;
+      if (phase === "boot") unit.boot = Math.max(unit.boot, missed.total);
     }
 
     const kept = chosen([...byHash.values()], BOOT_BYTES, MAX_PACK_BYTES);

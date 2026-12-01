@@ -9,7 +9,6 @@
 // Every publication is a revision of its own. The manifest names the revision that new machines
 // continue from, and it is replaced only when all parts of a new revision are in the bucket.
 
-import { retried } from "../shared/retry";
 import { isGroupRow } from "./ram-pages";
 import { BLOCK_SIZE, Kind, SYNC_BYTES, type BlockStore } from "./store";
 
@@ -113,7 +112,7 @@ export async function importSnapshot(
   for (let first = 0; first < manifest.parts; first += PARTS_IN_FLIGHT) {
     const count = Math.min(PARTS_IN_FLIGHT, manifest.parts - first);
     const fetched = await Promise.all(
-      Array.from({ length: count }, (_, i) => retried(() => bucket.snapshotPart(name, manifest.revision, first + i))),
+      Array.from({ length: count }, (_, i) => bucket.snapshotPart(name, manifest.revision, first + i)),
     );
     for (const buffer of fetched) {
       const part = new Uint8Array(buffer);
