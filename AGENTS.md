@@ -66,10 +66,11 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
   the TLB was a static, its address was in every module, and each build of Stratum made every
   stored module useless, with no sign of it except cold boots that ran interpreted (0 hits
   with 4 MiB of modules loaded). When a build does generate other code, a new module begins
-  with the `work` and `boot` of the stored ones from the same page and entry points, and they
-  lose half of their `boot` with every report of a machine that needed it and not them (`source`
-  in `jit-pack.ts`). Nothing is deleted for it: a page that is mapped twice can have two modules
-  from one source.
+  with the `work` and `boot` of the stored ones from the same page and entry points, and a
+  module that four reports in a row passed over for one from the same source is left out of
+  what a booting machine loads until a machine runs or misses it again (`source` in
+  `jit-pack.ts`). Nothing is deleted or devalued for it: a page that is mapped twice can have
+  two modules from one source.
 - **Snapshots** (`src/engine/snapshot.ts`): the checkpoint of a booted machine in R2. A new machine
   of the same catalog system (`Stored.os`) with no checkpoint of its own copies it and continues
   from there. Each publication is a revision of its own; the manifest names the current one.

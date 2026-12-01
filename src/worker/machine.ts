@@ -332,12 +332,14 @@ export class MachineDO extends DurableObject<Env> {
     if (report?.state === "stopped" || report?.state === "failed") {
       this.stopped();
       report = null;
+      // A reload that was asked for is not lost with the guest: the next start loads the newest modules
+      if (this.reloadWantedSince !== null) await this.sleep(stored);
     }
     if (!report) {
       // After the platform evicted this object, the machine waits for someone to connect
       if (!this.wanted) return null;
       await this.start();
-      report = await engine.report();
+      report = await this.engine(this.machine).report();
     }
     this.wanted = false;
 
@@ -575,6 +577,7 @@ export class MachineDO extends DurableObject<Env> {
   private async sleep(stored: Stored): Promise<void> {
     await this.unload(stored, "stopped", "Saved. Reconnect to resume.");
     this.keepPack(undefined);
+    this.reloadWantedSince = null;
   }
 
   /** Save the machine and start this object again, so that the next connection loads the engine with the current pack. */

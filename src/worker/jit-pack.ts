@@ -52,6 +52,12 @@ const indexEntry = z.object({
    * booted. It does not fade: a boot runs the same code every time, and runs it once.
    */
   boot: z.number().default(0),
+  /**
+   * How many reports in a row needed another module from the same source and not this one
+   * (see `source`). After PASSED_OVER of them it is left out of what a booting machine loads,
+   * until a machine runs or misses it again.
+   */
+  passedOver: z.number().default(0),
 });
 type IndexEntry = z.infer<typeof indexEntry>;
 
@@ -179,11 +185,16 @@ const UNNEEDED = 0.5;
 /**
  * What a module was generated from: the page (its key) and the entry points into it. The
  * emulator generates one module from that, except that a branch into another mapping of the same
- * page is part of the module only while that mapping exists.
+ * page is part of the module only while that mapping exists. So two modules from one source
+ * are two mappings, which machines need by turns, or one of them is of a build of the emulator
+ * that generated other code, which no machine needs again.
  */
 function source(unit: Pick<IndexEntry, "keyLow" | "keyHigh" | "entryPoints">): string {
   return `${unit.keyHigh}:${unit.keyLow}:${unit.entryPoints.join()}`;
 }
+
+/** A module that was passed over this often in a row is taken for one that no machine needs again. */
+const PASSED_OVER = 4;
 
 /** The modules that are worth most for their size come first. The order is the same for everyone. */
 function byWorth(a: IndexEntry, b: IndexEntry): number {
@@ -204,7 +215,7 @@ function chosen<Unit extends IndexEntry>(units: Unit[], bootBytes: number, bytes
       size += unit.length;
     }
   };
-  if (bootBytes > 0) take(units.filter((unit) => unit.boot > 0).sort(byBoot), bootBytes);
+  if (bootBytes > 0) take(units.filter((unit) => unit.boot > 0 && unit.passedOver < PASSED_OVER).sort(byBoot), bootBytes);
   take(units.toSorted(byWorth), bytes);
   return [...taken];
 }
@@ -240,6 +251,7 @@ export async function updatePack(bucket: R2Bucket, key: string, report: JitRepor
         length: unit.code.length,
         work: Math.max(0, ...siblings.map((sibling) => sibling.work)),
         boot: Math.max(0, ...siblings.map((sibling) => sibling.boot)),
+        passedOver: 0,
         code: unit.code,
       };
       byHash.set(hash, fresh);
@@ -255,12 +267,9 @@ export async function updatePack(bucket: R2Bucket, key: string, report: JitRepor
       unit.work += missed.instructions;
       if (phase === "boot") unit.boot = Math.max(unit.boot, missed.total);
     }
-    // The machine needed one module from a source and not the others from it: those are of a
-    // build that generated other code, or of another mapping of the page. To a boot they are
-    // worth half of what they were. One of another mapping is missed again by its machines
     for (const siblings of bySource.values()) {
-      if (siblings.length < 2 || !siblings.some(needed)) continue;
-      for (const unit of siblings) if (!needed(unit)) unit.boot *= UNNEEDED;
+      const one = siblings.some(needed);
+      for (const unit of siblings) unit.passedOver = needed(unit) ? 0 : unit.passedOver + (one ? 1 : 0);
     }
 
     const kept = chosen([...byHash.values()], BOOT_BYTES, MAX_PACK_BYTES);
