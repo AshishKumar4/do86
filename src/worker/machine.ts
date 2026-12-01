@@ -316,7 +316,16 @@ export class MachineDO extends DurableObject<Env> {
         () => false,
       );
     if (answers) await this.ctx.storage.setAlarm(Date.now() + SLICE_RETRY_MS);
-    else this.stopped();
+    else await this.ended(stored);
+  }
+
+  /**
+   * The guest has stopped by itself, or the engine is gone. A reload that was asked for is not
+   * lost with it: the engine is unloaded, and the next start loads the newest modules.
+   */
+  private async ended(stored: Stored): Promise<void> {
+    this.stopped();
+    if (this.reloadWantedSince !== null) await this.sleep(stored);
   }
 
   /**
@@ -330,10 +339,8 @@ export class MachineDO extends DurableObject<Env> {
     const engine = this.engine(stored);
     let report = this.running ? await engine.report() : null;
     if (report?.state === "stopped" || report?.state === "failed") {
-      this.stopped();
+      await this.ended(stored);
       report = null;
-      // A reload that was asked for is not lost with the guest: the next start loads the newest modules
-      if (this.reloadWantedSince !== null) await this.sleep(stored);
     }
     if (!report) {
       // After the platform evicted this object, the machine waits for someone to connect

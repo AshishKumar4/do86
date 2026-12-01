@@ -204,8 +204,10 @@ function byBoot(a: IndexEntry, b: IndexEntry): number {
   return b.boot / b.length - a.boot / a.length || (a.hash < b.hash ? -1 : 1);
 }
 
-/** Up to `bootBytes` of the modules that are worth most to a boot, then the ones that are worth most, `bytes` in all. */
-function chosen<Unit extends IndexEntry>(units: Unit[], bootBytes: number, bytes: number): Unit[] {
+const passedOver = (unit: IndexEntry) => unit.passedOver >= PASSED_OVER;
+
+/** Up to `bootBytes` from `forBoot` in its order, then the modules that are worth most, `bytes` in all. */
+function chosen<Unit extends IndexEntry>(units: Unit[], forBoot: Unit[], bootBytes: number, bytes: number): Unit[] {
   const taken = new Set<Unit>();
   let size = 0;
   const take = (ranked: Unit[], limit: number) => {
@@ -215,9 +217,20 @@ function chosen<Unit extends IndexEntry>(units: Unit[], bootBytes: number, bytes
       size += unit.length;
     }
   };
-  if (bootBytes > 0) take(units.filter((unit) => unit.boot > 0 && unit.passedOver < PASSED_OVER).sort(byBoot), bootBytes);
+  take(forBoot, bootBytes);
   take(units.toSorted(byWorth), bytes);
   return [...taken];
+}
+
+/**
+ * What a pack keeps. Of the modules that are worth something to a boot it keeps twice what a
+ * booting machine loads, the passed-over ones last: one that is needed again has its worth still.
+ */
+function retained<Unit extends IndexEntry>(units: Unit[]): Unit[] {
+  const forBoot = units
+    .filter((unit) => unit.boot > 0)
+    .sort((a, b) => Number(passedOver(a)) - Number(passedOver(b)) || byBoot(a, b));
+  return chosen(units, forBoot, 2 * BOOT_BYTES, MAX_PACK_BYTES);
 }
 
 /**
@@ -272,7 +285,7 @@ export async function updatePack(bucket: R2Bucket, key: string, report: JitRepor
       for (const unit of siblings) unit.passedOver = needed(unit) ? 0 : unit.passedOver + (one ? 1 : 0);
     }
 
-    const kept = chosen([...byHash.values()], BOOT_BYTES, MAX_PACK_BYTES);
+    const kept = retained([...byHash.values()]);
 
     // A version of its own each time, also for the same modules: nobody else names it, so it
     // can go when this update loses, and when it is old
@@ -301,7 +314,8 @@ export async function updatePack(bucket: R2Bucket, key: string, report: JitRepor
 /** The modules of a pack that an engine loads in a phase, as many as fit. */
 function loadedUnits<Unit extends IndexEntry>(units: Unit[], phase: Phase): Unit[] {
   // In one order: the loader is to get the same code for a version every time
-  return chosen(units, phase === "boot" ? BOOT_BYTES : 0, LOADED_BYTES).sort((a, b) => (a.hash < b.hash ? -1 : 1));
+  const forBoot = phase === "boot" ? units.filter((unit) => unit.boot > 0 && !passedOver(unit)).sort(byBoot) : [];
+  return chosen(units, forBoot, BOOT_BYTES, LOADED_BYTES).sort((a, b) => (a.hash < b.hash ? -1 : 1));
 }
 
 export function packModules(pack: Pack, phase: Phase): Record<string, WorkerLoaderModule> {
