@@ -1,11 +1,15 @@
 // Puts the images that the catalog boots from the bucket into the bucket.
 // Usage: bun scripts/images.ts [key ...]   (default: every image of the catalog)
+//
+// An image of more than 300 MiB is too large for wrangler. The deployed worker copies it from
+// its URL into the bucket: set DO86_HOST and DO86_ADMIN_TOKEN for that.
 
 import { mkdir } from "node:fs/promises";
 import { $ } from "bun";
 import { CATALOG, type MediaSource } from "../src/shared/catalog";
 
 const BUCKET = "do86-assets";
+const WRANGLER_MAX_BYTES = 300 * 1024 * 1024;
 const root = new URL("..", import.meta.url).pathname;
 const downloads = `${root}.scratch/images`;
 
@@ -20,6 +24,7 @@ const ORIGINS: Record<string, string | (() => Uint8Array)> = {
   "images/aqeous-disk.img": () => aqeousDisk(32 * 1024 * 1024),
   "images/dsl-4.11.rc2.iso": `${COPY_SH}dsl-4.11.rc2.iso`,
   "images/TinyCore-11.0.iso": `${COPY_SH}TinyCore-11.0.iso`,
+  "images/slax-32bit-debian-12.2.0.iso": "https://ftp.sh.cvut.cz/slax/Slax-12.x/slax-32bit-debian-12.2.0.iso",
   "images/slitaz-rolling-2024.iso": `${COPY_SH}slitaz-rolling-2024.iso`,
   "images/linux4.iso": `${COPY_SH}linux4.iso`,
   "images/HelenOS-0.14.1-ia32.iso": `${COPY_SH}HelenOS-0.14.1-ia32.iso`,
@@ -127,6 +132,26 @@ const needed = new Set(
 const unknown = [...needed].filter((key) => !Object.hasOwn(ORIGINS, key));
 if (unknown.length > 0) throw new Error(`The catalog uses images without an origin: ${unknown.join(", ")}`);
 
+async function download(url: string, file: string): Promise<void> {
+  if (await Bun.file(file).exists()) return;
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${url}: status ${response.status}`);
+  await Bun.write(file, response);
+}
+
+/** Have the deployed worker copy an image that is too large for wrangler. An image that is there stays. */
+async function copyThroughWorker(key: string, url: string): Promise<void> {
+  const { DO86_HOST: host, DO86_ADMIN_TOKEN: token } = process.env;
+  if (!host || !token) throw new Error(`${key} is too large for wrangler: set DO86_HOST and DO86_ADMIN_TOKEN to copy it`);
+  const copied = await fetch(`https://${host}/api/${key}`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ url }),
+  });
+  console.log(`${key}: ${copied.status} ${await copied.text()}`);
+  if (!copied.ok && copied.status !== 409) throw new Error(`Copying ${key} failed`);
+}
+
 await mkdir(downloads, { recursive: true });
 for (const key of Bun.argv.length > 2 ? Bun.argv.slice(2) : needed) {
   const origin = ORIGINS[key];
@@ -136,13 +161,20 @@ for (const key of Bun.argv.length > 2 ? Bun.argv.slice(2) : needed) {
   if (typeof origin === "function") {
     await Bun.write(file, origin());
   } else if (origin.startsWith("http")) {
-    if (!(await Bun.file(file).exists())) {
-      const response = await fetch(origin);
-      if (!response.ok) throw new Error(`${origin}: status ${response.status}`);
-      await Bun.write(file, response);
+    const head = await fetch(origin, { method: "HEAD" });
+    const length = head.ok ? head.headers.get("Content-Length") : null;
+    // A server that does not say how large the image is: the download shows it
+    if (length === null) await download(origin, file);
+    if ((length === null ? Bun.file(file).size : Number(length)) > WRANGLER_MAX_BYTES) {
+      await copyThroughWorker(key, origin);
+      continue;
     }
+    await download(origin, file);
   } else {
     file = origin;
+  }
+  if (Bun.file(file).size > WRANGLER_MAX_BYTES) {
+    throw new Error(`${key} is over the limit of wrangler and has no URL that the worker could copy it from`);
   }
 
   console.log(`${key} (${Bun.file(file).size} bytes)`);

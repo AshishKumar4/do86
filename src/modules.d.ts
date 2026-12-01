@@ -9,6 +9,11 @@ declare module "*/engine.txt" {
 declare module "*/manifest.json" {
   /** Changes when the engine or the emulator does. */
   export const id: string;
+  /**
+   * Changes when the emulator does. The modules of its JIT and the snapshots of machines are of
+   * use to every engine with the same emulator.
+   */
+  export const emulator: string;
 }
 
 declare module "*.bin" {

@@ -1,0 +1,218 @@
+{
+ "freedos": {
+  "bootSeconds": 2,
+  "text": [
+   "Can't disable A20 - ignored",
+   "FreeDOS HIMEM 2.07 [Feb 13 2003] (c) 1995, Till Gerken 2001-2003 tom ehlert",
+   "Interface : XMS 2.00 80386 64MB",
+   "Kernel: allocated 46 Diskbuffers = 24472 Bytes in HMA",
+   "",
+   "FreeCom version 0.82 pl 3 XMS_Swap [Dec 10 2003 06:49:21]",
+   "",
+   "",
+   "Welcome to FreeDOS (http://www.freedos.org)!",
+   "Running on copy.sh/v86/",
+   "",
+   "Try 'invaders' or 'snake' or 'tetris' for fun.",
+   "",
+   "A:\\>"
+  ]
+ },
+ "kolibri": {
+  "bootSeconds": 18,
+  "picture": true
+ },
+ "linux": {
+  "bootSeconds": 18,
+  "text": [
+   "NET: Registered PF_PACKET protocol family",
+   "9pnet: Installing 9P2000 support",
+   "NET: Registered PF_VSOCK protocol family",
+   "sched_clock: Marking stable (2387994211, 973285)->(2390869147, -1901651)",
+   "clk: Disabling unused clocks",
+   "Freeing unused kernel image (initmem) memory: 6616K",
+   "Write protecting kernel text and read-only data: 6452k",
+   "Run /init as init process",
+   "9pnet_virtio: no channels available for device host9p",
+   "mount: mounting host9p on /mnt failed: No such file or directory",
+   "",
+   "Enable networking using 'udhcpc'",
+   "Files send via emulator appear in /mnt/",
+   "~%"
+  ]
+ },
+ "linux4": {
+  "bootSeconds": 28,
+  "text": [
+   "led with error -2",
+   "[    8.755318] cfg80211: failed to load regulatory.db",
+   "[    8.755505] ALSA device list:",
+   "[    8.755554]   No soundcards found.",
+   "[    8.756848] Freeing unused kernel memory: 1464K",
+   "[    8.758721] Write protecting the kernel text: 8320k",
+   "[    8.759814] Write protecting the kernel read-only data: 2344k",
+   "",
+   "[    9.605019] input: ImExPS/2 Generic Explorer Mouse as /devices/platform/i8042",
+   "/serio1/input/input2",
+   "[    9.622717] 9pnet_virtio: no channels available for device host9p",
+   "mount: mounting host9p on /mnt failed: No such file or directory",
+   "Files send via emulator appear in /mnt/",
+   "~% [    9.642274] 9pnet_virtio: no channels available for device host9p"
+  ]
+ },
+ "serenity": {
+  "bootSeconds": null
+ },
+ "tinycore": {
+  "bootSeconds": 256,
+  "picture": true
+ },
+ "netbsd": {
+  "bootSeconds": 237,
+  "text": [
+   "Starting virecover.",
+   "Starting local daemons:.",
+   "Updating motd.",
+   "postfix: rebuilding /etc/mail/aliases (missing /etc/mail/aliases.db)",
+   "newaliases: warning: valid_hostname: empty hostname",
+   "newaliases: fatal: unable to use my own hostname",
+   "Dec  1 00:41:23  postfix/sendmail[370]: fatal: unable to use my own hostname",
+   "Starting inetd.",
+   "Starting cron.",
+   "Tue Dec  1 00:41:23 MSK 2026",
+   "",
+   "NetBSD/i386 (Amnesiac) (console)",
+   "",
+   "login:"
+  ]
+ },
+ "reactos": {
+  "bootSeconds": null
+ },
+ "haiku": {
+  "bootSeconds": null
+ },
+ "slitaz": {
+  "bootSeconds": null
+ },
+ "aqeous": {
+  "bootSeconds": null
+ },
+ "dsl": {
+  "bootSeconds": null
+ },
+ "tilck": {
+  "bootSeconds": 12,
+  "picture": true
+ },
+ "mikeos": {
+  "bootSeconds": 1,
+  "text": [
+   "                    Please select an interface: OK for the",
+   "                    program menu, Cancel for command line.",
+   "",
+   "                              OK            Cancel",
+   "",
+   "",
+   "",
+   "",
+   "",
+   "",
+   "",
+   "",
+   "",
+   " Version 4.7.0"
+  ]
+ },
+ "openbsd": {
+  "bootSeconds": 377,
+  "text": [
+   "starting RPC daemons:.",
+   "savecore: no core dump",
+   "acpidump: RSDT entry 2 is corrupt",
+   "clearing /tmp",
+   "kern.securelevel: 0 -> 1",
+   "creating runtime link editor directory cache.",
+   "preserving editor files.",
+   "starting network daemons:.",
+   "starting local daemons:.",
+   "Mon Nov 30 21:42:17 UTC 2026",
+   "",
+   "OpenBSD/i386 (nyu.nyu) (ttyC0)",
+   "",
+   "login:"
+  ]
+ },
+ "helenos": {
+  "bootSeconds": 36,
+  "picture": true
+ },
+ "elks": {
+  "bootSeconds": 2,
+  "text": [
+   "device_setup: BIOS drive 0x80, root device 0x300",
+   "PC/AT class machine, syscaps 0xff, 639K base ram.",
+   "ELKS kernel 0.7.0 (59312 text, 12128 ftext, 8528 data, 42624 bss, 14382 heap)",
+   "Kernel text at 2d0:0000, ftext 114b:0000, data 1441:0000, top 9fc0:0, 493K free",
+   "FAT: me=f0,csz=2,#f=2,floc=1,fsz=124,rloc=249,#d=512,dloc=281,#s=63504,ts=0",
+   "FAT: total 31M, fat16 format",
+   "VFS: Mounted root 0x0300 (msdos filesystem).",
+   "Running /etc/rc.sys script",
+   "Mon Nov 30 21:44:03 2026",
+   "",
+   "",
+   "ELKS 0.7.0",
+   "",
+   "login:"
+  ]
+ },
+ "minix": {
+  "bootSeconds": 89,
+  "text": [
+   "Starting services: random pty uds ipc log printer.",
+   "Starting daemons: update syslogd.",
+   "",
+   "Welcome to MINIX.",
+   "",
+   "The system is now running and many commands work normally.  To use MINIX",
+   "in a serious way, you need to install it to your hard disk.",
+   "",
+   "Type \"root\" at the login prompt, and hit enter.",
+   "Then type \"setup\" and hit enter to start the installation process.",
+   "",
+   "Minix/i386 (minix) (console)",
+   "",
+   "login:"
+  ]
+ },
+ "redox": {
+  "bootSeconds": 82,
+  "picture": true
+ },
+ "plan9": {
+  "bootSeconds": 240,
+  "picture": true
+ },
+ "freebsd": {
+  "bootSeconds": 411,
+  "text": [
+   "Clearing /tmp (X related).",
+   "Updating motd:.",
+   "Mounting late filesystems:.",
+   "Configuring vt: blanktime.",
+   "Starting sendmail_submit.",
+   "Starting sendmail_msp_queue.",
+   "Starting cron.",
+   "Starting background file system checks in 60 seconds.",
+   "",
+   "Mon Nov 30 21:43:18 UTC 2026",
+   "",
+   "FreeBSD/i386 (nyu) (ttyv0)",
+   "",
+   "login:"
+  ]
+ },
+ "toaruos": {
+  "bootSeconds": null
+ }
+}

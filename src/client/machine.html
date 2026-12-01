@@ -4,25 +4,30 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>do86</title>
+    <link rel="icon" href="/logo.svg" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body class="machine">
     <header>
-      <a href="/">&#8592; do86</a>
+      <a class="logo" href="/" title="All systems"><img src="/logo.svg" alt="do86" /></a>
       <span id="name"></span>
       <span id="status" data-state="starting">connecting</span>
       <span id="speed"></span>
       <span class="spacer"></span>
-      <button id="ctrl-alt-del" title="Send Ctrl+Alt+Del to the machine">Ctrl+Alt+Del</button>
-      <button id="save" title="Save the machine now">Save</button>
-      <button id="reboot" title="Switch the machine off and on. Its disks stay.">Reboot</button>
-      <button id="toggle-serial" title="The serial port of the machine">Serial</button>
-      <button id="toggle-stats">Stats</button>
-      <button id="fullscreen">Fullscreen</button>
+      <div class="tools">
+        <button id="keyboard" aria-pressed="false" title="Show the keyboard of this device">Keyboard</button>
+        <button id="ctrl-alt-del" title="Send Ctrl+Alt+Del to the machine">Ctrl+Alt+Del</button>
+        <button id="save" title="Save the machine now">Save</button>
+        <button id="reboot" title="Switch the machine off and on. Its disks stay.">Reboot</button>
+        <button id="toggle-serial" title="The serial port of the machine">Serial</button>
+        <button id="toggle-stats" title="What the machine does">Stats</button>
+        <button id="fullscreen">Fullscreen</button>
+      </div>
     </header>
     <main>
       <div id="display">
         <canvas id="screen" width="720" height="400" tabindex="0"></canvas>
+        <div id="hint" hidden>Click the screen to give it the mouse. Esc gives it back.</div>
         <div id="overlay">
           <div class="spinner" id="overlay-spinner"></div>
           <div id="overlay-title">Connecting</div>
@@ -36,6 +41,8 @@
       <div id="serial-output"></div>
       <input id="serial-input" type="text" placeholder="Type a line for the serial port and press Enter" autocomplete="off" />
     </section>
+    <!-- What a phone types on its own keyboard goes to the machine through this -->
+    <textarea id="soft-keyboard" tabindex="-1" aria-label="Keyboard of the machine" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
     <script type="module" src="/machine.js"></script>
   </body>
 </html>

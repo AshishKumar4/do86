@@ -129,19 +129,25 @@ export interface RamStats {
 }
 
 export interface CPU {
-  wasm_memory: WebAssembly.Memory;
-  instruction_counter: { readonly byteOffset: number };
   ram_save_changed(store: (extent: number, bytes: Uint8Array) => void, maxExtents: number): boolean;
   ram_save_low(store: (extent: number, bytes: Uint8Array) => void): void;
   ram_restore_from_store(storedExtents: Iterable<number>): void;
   ram_get_stats(): RamStats;
   /**
    * A run of the cpu ends after this much work, or when the guest has nothing to do. Work is
-   * instructions plus the extra work that slow ones are (get_extra_work_ptr).
+   * instructions plus the extra work that slow ones are (count_work in Stratum).
    */
   set_main_loop_work(work: number): void;
-  /** Where in wasm memory the 32-bit count of extra work is. */
-  get_extra_work_ptr(): number;
+  /**
+   * The clock of the emulated hardware for one run of the cpu, in milliseconds: it starts at
+   * `now`, moves by `msPerWork` with each unit of work, slows down as it gets ahead of `real`
+   * and stops `maxAhead` beyond it. The cpu reads it without a call into JavaScript. Devices in
+   * JavaScript still call `microtick`, which has to return `clock_now()` during the run.
+   */
+  clock_begin(now: number, real: number, msPerWork: number, maxAhead: number): void;
+  clock_now(): number;
+  /** Ends the run. Returns the work that the cpu did in it. */
+  clock_end(): number;
   /** The store has made durable what it was given: eviction may give it more. */
   ram_writes_synced(): void;
   video_memory_save_changed(store: (chunk: number, bytes: Uint8Array) => void, maxChunks: number): boolean;

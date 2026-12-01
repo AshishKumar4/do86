@@ -2,12 +2,63 @@
 // its IMAGES binding (src/engine/media.ts).
 
 import { WorkerEntrypoint } from "cloudflare:workers";
+import { z } from "zod";
 import type { ImageBucket } from "../engine/media";
+import type { SnapshotBucket, SnapshotManifest } from "../engine/snapshot";
 import type { Env } from "./env";
 
 const PREFIX = "images/";
+const SNAPSHOT_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const REVISION = /^[0-9a-f-]{36}$/;
 
-export class Images extends WorkerEntrypoint<Env> implements ImageBucket {
+const manifestSchema: z.ZodType<SnapshotManifest> = z.object({
+  revision: z.string().regex(REVISION),
+  spec: z.string(),
+  stateBytes: z.int().positive(),
+  clockMs: z.number().nonnegative(),
+  parts: z.int().positive(),
+  blocks: z.int().positive(),
+  bytes: z.int().nonnegative(),
+});
+
+/** Where the manifest of a snapshot is. Snapshots are per build of the emulator. */
+function snapshotManifestKey(emulator: string, name: string): string {
+  if (!SNAPSHOT_NAME.test(name)) throw new Error(`Not a snapshot name: ${name}`);
+  return `snapshots/${emulator}/${name}/manifest.json`;
+}
+
+function snapshotPartKey(emulator: string, name: string, revision: string, index: number): string {
+  if (!SNAPSHOT_NAME.test(name) || !REVISION.test(revision)) throw new Error(`Not a snapshot: ${name}/${revision}`);
+  return `snapshots/${emulator}/${name}/${revision}/${index}.part`;
+}
+
+/** The manifest of the snapshot that was published last, or null if there is none that reads as one. */
+export async function readSnapshotManifest(bucket: R2Bucket, emulator: string, name: string): Promise<SnapshotManifest | null> {
+  const object = await bucket.get(snapshotManifestKey(emulator, name));
+  const manifest = object ? manifestSchema.safeParse(await object.json().catch(() => null)) : null;
+  return manifest?.success ? manifest.data : null;
+}
+
+/** `emulator`: the build of the emulator that this binding is for. */
+export class Images extends WorkerEntrypoint<Env, { emulator: string }> implements ImageBucket, SnapshotBucket {
+  snapshotManifest(name: string): Promise<SnapshotManifest | null> {
+    return readSnapshotManifest(this.env.BUCKET, this.ctx.props.emulator, name);
+  }
+
+  async snapshotPart(name: string, revision: string, index: number): Promise<ArrayBuffer> {
+    const object = await this.env.BUCKET.get(snapshotPartKey(this.ctx.props.emulator, name, revision, index));
+    if (!object) throw new Error(`The snapshot ${name} has no part ${index}`);
+    return object.arrayBuffer();
+  }
+
+  async putSnapshotPart(name: string, revision: string, index: number, data: Uint8Array): Promise<void> {
+    await this.env.BUCKET.put(snapshotPartKey(this.ctx.props.emulator, name, revision, index), data);
+  }
+
+  async putSnapshotManifest(name: string, manifest: SnapshotManifest): Promise<void> {
+    await this.env.BUCKET.put(snapshotManifestKey(this.ctx.props.emulator, name), JSON.stringify(manifestSchema.parse(manifest)));
+  }
+
   async size(key: string): Promise<number> {
     const object = key.startsWith(PREFIX) ? await this.env.BUCKET.head(key) : null;
     if (!object) throw new Error(`There is no image ${key}`);

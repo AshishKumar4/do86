@@ -21,6 +21,7 @@ import {
   type Stats,
 } from "../src/shared/protocol";
 
+const RESETS_TOLERATED = 2;
 const { values: options, positionals } = parseArgs({
   args: Bun.argv.slice(2),
   allowPositionals: true,
@@ -28,6 +29,14 @@ const { values: options, positionals } = parseArgs({
     os: { type: "string", default: Object.keys(CATALOG).join(",") },
     seconds: { type: "string", default: "180" },
     only: { type: "string" },
+    /** Where the results and the last screens go, under .scratch. */
+    out: { type: "string", default: "e2e" },
+    /** A file with a machine to test in place of the catalog: { "spec": ... }. Its name in the results is "custom". */
+    spec: { type: "string" },
+    /** After a system has booted, publish it as the snapshot of its kind and start a second machine from that. Needs DO86_ADMIN_TOKEN. */
+    publish: { type: "boolean", default: false },
+    /** Print the state of each machine every 30 s while it boots. */
+    watch: { type: "boolean", default: false },
     parallel: { type: "string", default: "6" },
   },
 });
@@ -35,7 +44,7 @@ const host = positionals[0];
 if (!host) throw new Error("Usage: bun scripts/e2e.ts <host> [--os a,b] [--seconds 180] [--only boot]");
 
 const run = crypto.randomUUID().slice(0, 6);
-const out = new URL("../.scratch/e2e/", import.meta.url).pathname;
+const out = new URL(`../.scratch/${options.out}/`, import.meta.url).pathname;
 const bootSeconds = Number(options.seconds);
 
 const ENTER = 0x1c;
@@ -51,13 +60,15 @@ const BOOTED: Record<
     screen?: RegExp;
     serial?: RegExp;
     graphicalWidth?: number;
+    /** The serial port is a POSIX shell once the system has booted. */
+    shell?: boolean;
     /** The part of a graphical screen that is not black, at least. A desktop: 0.2, the default. */
     lit?: number;
     keys?: Array<{ when: RegExp; scancode: number }>;
   }
 > = {
   kolibri: { graphicalWidth: 800 },
-  linux: { serial: /~% $/ },
+  linux: { serial: /~% $/, shell: true },
   freedos: { screen: /A:\\>|FreeDOS/ },
   aqeous: { serial: /Launching the Shell[\s\S]*>\s*$/ },
   reactos: { graphicalWidth: 640 },
@@ -65,8 +76,10 @@ const BOOTED: Record<
   serenity: { graphicalWidth: 640 },
   dsl: { graphicalWidth: 800, keys: [{ when: /boot:/, scancode: ENTER }] },
   tinycore: { graphicalWidth: 800, keys: [{ when: /boot:\s*$/, scancode: ENTER }] },
+  // Shows its boot on a 1024x768 console, which is mostly black, then the desktop
+  slax: { graphicalWidth: 1024 },
   slitaz: { graphicalWidth: 800 },
-  linux4: { serial: /~% $/ },
+  linux4: { serial: /~% $/, shell: true },
   openbsd: { screen: /login:/ },
   netbsd: { screen: /login:/ },
   freebsd: { screen: /login:/ },
@@ -130,7 +143,7 @@ class Viewer {
       this.note(`closed ${event.code} ${event.reason}`);
       if (this.socket !== socket) return;
       // Like the browser: a machine that stopped or failed stays so, any other connection comes back
-      const reconnect = !this.closed && this.state !== "stopped" && this.state !== "failed";
+      const reconnect = !this.closed && this.state !== "failed" && !(this.state === "stopped" && this.detail !== "");
       this.state = "disconnected";
       if (reconnect) setTimeout(() => void this.connect().catch(() => {}), 500);
     });
@@ -223,6 +236,19 @@ class Viewer {
     return lit / (this.rgb.length / 3);
   }
 
+  /** The fraction of the graphical screen that is not of its most common colour. An empty desktop has almost none. */
+  detailFraction(): number {
+    const counts = new Map<number, number>();
+    let sampled = 0;
+    for (let i = 0; i < this.rgb.length; i += 12) {
+      const colour = ((this.rgb[i] ?? 0) << 16) | ((this.rgb[i + 1] ?? 0) << 8) | (this.rgb[i + 2] ?? 0);
+      counts.set(colour, (counts.get(colour) ?? 0) + 1);
+      sampled++;
+    }
+    if (sampled === 0) return 0;
+    return 1 - Math.max(...counts.values()) / sampled;
+  }
+
   /** The graphical screen as a PNG file. */
   png(): Uint8Array | null {
     if (!this.graphical || this.width === 0) return null;
@@ -278,6 +304,10 @@ interface Result {
   os: string;
   id: string;
   checks: Record<string, string>;
+  /** What showed that the system had booted: its serial port, its text screen or a graphical screen. */
+  bootedBy: "serial" | "text" | "graphics" | null;
+  /** How long the system took to boot, or null if it did not. */
+  bootSeconds: number | null;
   ok: boolean;
   statuses: string[];
   screen: string;
@@ -292,10 +322,77 @@ async function act(id: string, action: string): Promise<void> {
   if (!response.ok) throw new Error(`${action}: status ${response.status} ${await response.text()}`);
 }
 
+type Booted = (typeof BOOTED)[string];
+
+function showsBooted(viewer: Viewer, expected: Booted): boolean {
+  if (expected.serial) return expected.serial.test(viewer.serial);
+  if (expected.screen) return expected.screen.test(viewer.screenText());
+  return (
+    viewer.graphical &&
+    viewer.width >= (expected.graphicalWidth ?? 640) &&
+    viewer.litFraction() > (expected.lit ?? 0.2) &&
+    // A screen of one colour is a display server without a desktop yet
+    viewer.detailFraction() > (expected.lit === undefined ? 0.03 : 0.005)
+  );
+}
+
+/**
+ * Publish the machine as the snapshot of its kind, then start a second machine of that kind and
+ * see it continue from there.
+ */
+async function publishAndClone(
+  id: string,
+  os: string,
+  expected: Booted,
+  check: (name: string, passed: boolean, detail: string) => boolean,
+): Promise<void> {
+  // Let the system settle: what it still loads now, every machine would load again
+  await sleep(20_000);
+  const publishedAt = Date.now();
+  const published = await fetch(api(id, "publish"), {
+    method: "POST",
+    headers: { Authorization: `Bearer ${process.env.DO86_ADMIN_TOKEN ?? ""}` },
+  });
+  const answer: object | null = await published.json();
+  const field = (name: string) => (answer && name in answer ? String(Reflect.get(answer, name)) : "");
+  const size = `${field("blocks")} blocks, ${(Number(field("bytes")) / 1048576).toFixed(0)} MB in ${field("parts")} parts`;
+  const detail = published.ok ? `${size}, ${Date.now() - publishedAt} ms` : `${published.status} ${field("error")}`;
+  if (!check("publish", published.ok, detail)) return;
+
+  const cloneId = `${id}-clone`;
+  const clone = new Viewer(cloneId);
+  try {
+    await fetch(api(cloneId), { method: "POST", body: JSON.stringify({ os }) });
+    const startedAt = Date.now();
+    await clone.connect();
+    // A machine that copied a snapshot says so before it continues. One that booted instead
+    // may also say "restoring" later, after its engine was loaded again
+    const copied = () => clone.statuses.findIndex((status) => status.includes("copying its snapshot"));
+    const restored = () => clone.statuses.findIndex((status) => status.includes("restoring"));
+    const continued = await clone.until(() => {
+      if (clone.state !== "running" || copied() < 0 || restored() < copied()) return false;
+      // The serial port of a machine that continues says nothing until it is asked
+      return expected.serial ? clone.stats !== null : showsBooted(clone, expected);
+    }, 120);
+    // A shell that was at its prompt when the snapshot was taken answers in the new machine
+    const alive = !expected.shell || (await clone.shell("echo snap-$((20+3))", /snap-23/, 20)) !== null;
+    check(
+      "from snapshot",
+      continued && alive,
+      `after ${((Date.now() - startedAt) / 1000).toFixed(1)} s; ${clone.statuses.slice(0, 6).join("; ").slice(0, 300)}`,
+    );
+  } finally {
+    clone.close();
+    await fetch(api(cloneId), { method: "DELETE" });
+  }
+}
+
 async function test(os: string): Promise<Result> {
   const id = `e2e-${run}-${os}`;
   const viewer = new Viewer(id);
   const checks: Record<string, string> = {};
+  let bootedBy: Result["bootedBy"] = null;
+  let bootedAfterSeconds: number | null = null;
   const check = (name: string, passed: boolean, detail: string) => {
     checks[name] = `${passed ? "ok" : "FAILED"} ${detail}`;
     console.log(`  ${os}: ${name}: ${checks[name]}`);
@@ -303,7 +400,8 @@ async function test(os: string): Promise<Result> {
   };
 
   try {
-    const created = await fetch(api(id), { method: "POST", body: JSON.stringify({ os }) });
+    const body = options.spec ? await Bun.file(options.spec).text() : JSON.stringify({ os });
+    const created = await fetch(api(id), { method: "POST", body });
     if (!check("create", created.ok, `status ${created.status} ${created.ok ? "" : await created.text()}`)) {
       throw new Error("create");
     }
@@ -312,7 +410,15 @@ async function test(os: string): Promise<Result> {
     const expected = BOOTED[os] ?? {};
     const startedAt = Date.now();
     let keyAt = 0;
+    let watchedAt = Date.now();
     const booted = await viewer.until(() => {
+      if (options.watch && Date.now() - watchedAt > 30_000) {
+        watchedAt = Date.now();
+        const screen = viewer.graphical
+          ? `${viewer.width}x${viewer.height}, ${Math.round(viewer.litFraction() * 100)}% lit, ${Math.round(viewer.detailFraction() * 100)}% detail`
+          : viewer.screenText().split("\n").slice(-2).join(" / ");
+        console.log(`  ${os} +${Math.round((Date.now() - startedAt) / 1000)}s ${viewer.state}: ${screen.slice(0, 200)}`);
+      }
       // A key for the menu on the screen, again every few seconds while the menu stays
       const key = (expected.keys ?? []).find(({ when }) => when.test(viewer.screenText()));
       if (key && Date.now() - keyAt > 5000) {
@@ -320,16 +426,14 @@ async function test(os: string): Promise<Result> {
         viewer.send({ type: "key", down: true, scancode: key.scancode });
         viewer.send({ type: "key", down: false, scancode: key.scancode });
       }
-      if (expected.serial) return expected.serial.test(viewer.serial);
-      if (expected.screen) return expected.screen.test(viewer.screenText());
-      return (
-        viewer.graphical &&
-        viewer.width >= (expected.graphicalWidth ?? 640) &&
-        viewer.litFraction() > (expected.lit ?? 0.2)
-      );
+      return showsBooted(viewer, expected);
     }, bootSeconds);
+    if (booted) {
+      bootedBy = expected.serial ? "serial" : expected.screen ? "text" : "graphics";
+      bootedAfterSeconds = Math.round((Date.now() - startedAt) / 1000);
+    }
     const mode = viewer.graphical
-      ? `${viewer.width}x${viewer.height}, ${Math.round(viewer.litFraction() * 100)}% lit`
+      ? `${viewer.width}x${viewer.height}, ${Math.round(viewer.litFraction() * 100)}% lit, ${Math.round(viewer.detailFraction() * 100)}% detail`
       : "text";
     check("boot", booted, `after ${Math.round((Date.now() - startedAt) / 1000)} s, ${mode}, state ${viewer.state}`);
     // The clock of the machine against this one, over ten seconds in which the machine is not
@@ -346,6 +450,8 @@ async function test(os: string): Promise<Result> {
       if (viewer.statuses.length === statusesBefore) break;
     }
     check("clock", Math.abs(passed - real) < 2, `${passed.toFixed(1)} s passed in the machine in ${real.toFixed(1)} s`);
+
+    if (booted && options.publish) await publishAndClone(id, os, expected, check);
 
     if (os === "linux" && booted && options.only !== "boot") {
       const answer = await viewer.shell("echo do86-$((6*7))", /do86-42/, 20);
@@ -404,11 +510,20 @@ async function test(os: string): Promise<Result> {
   }
 
   const info: object | null = await fetch(api(id))
-    .then((response) => response.json())
+    .then((response) => (response.ok ? response.json() : null))
     .catch(() => null);
   const failures: string[] = [];
   if (info && "failures" in info && Array.isArray(info.failures)) {
     for (const failure of info.failures) failures.push(`${String(failure.at).slice(11, 19)} ${String(failure.text)}`);
+  }
+  // The object that owns a machine notes each time it starts again, and each time it meant to
+  const count = (beginning: string) => failures.filter((failure) => failure.slice(9).startsWith(beginning)).length;
+  const resets = count("owner started") - count("restarting:");
+  if (checks.boot) {
+    // The platform moves an engine that computes hard to another process, once or twice, and the
+    // machine continues from its last save. More than that is a fault of ours
+    if (!info) check("resets", false, "the machine did not say whether it was reset");
+    else check("resets", resets <= RESETS_TOLERATED, resets > 0 ? `the platform reset the machine ${resets} times` : "the machine was never reset");
   }
   const png = viewer.png();
   if (png) await Bun.write(`${out}${os}.png`, png);
@@ -416,6 +531,8 @@ async function test(os: string): Promise<Result> {
     os,
     id,
     checks,
+    bootedBy,
+    bootSeconds: bootedAfterSeconds,
     ok: Object.values(checks).every((value) => value.startsWith("ok")),
     statuses: viewer.statuses,
     screen: viewer.screenText(),
@@ -429,7 +546,7 @@ async function test(os: string): Promise<Result> {
 }
 
 await mkdir(out, { recursive: true });
-const queue = options.os.split(",");
+const queue = options.spec ? ["custom"] : options.os.split(",");
 const results: Result[] = [];
 await Promise.all(
   Array.from({ length: Number(options.parallel) }, async () => {

@@ -32,6 +32,10 @@ const ZERO_STATS = {
   checkpoints: 0,
   lastCheckpointMs: 0,
   lastCheckpointExtents: 0,
+  // New fields go here, at the end: a page that is open across a deployment reads the
+  // fields that it knows and ignores the rest
+  /** The share of the time that the engine computes, 0 to 1. The rest it waits. */
+  busyShare: 0,
 };
 
 export type Stats = typeof ZERO_STATS;
@@ -236,10 +240,11 @@ export function decodeServerMessage(data: Uint8Array): ServerMessage | null {
     case SERVER_TYPES.serial:
       return { type: "serial", data: data.subarray(1) };
     case SERVER_TYPES.stats: {
-      if (data.length !== 1 + STATS_BYTES) return null;
+      // A sender of another version has more fields at the end, or fewer
       const stats = { ...ZERO_STATS };
       let at = 1;
       for (const field of STAT_FIELDS) {
+        if (at + 8 > data.length) break;
         stats[field] = view.getFloat64(at, true);
         at += 8;
       }

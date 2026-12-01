@@ -12,6 +12,7 @@
   "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "do86-assets" }],
   "limits": { "cpu_ms": 300000, "subrequests": 10000000 },
   "observability": { "enabled": true },
+  "version_metadata": { "binding": "VERSION" },
 
   "env": {
     "production": {
@@ -24,6 +25,7 @@
         { "tag": "v2", "new_sqlite_classes": ["MachineDO"], "deleted_classes": ["LinuxVM"] }
       ],
       "worker_loaders": [{ "binding": "LOADER" }],
+      "version_metadata": { "binding": "VERSION" },
       "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "do86-assets" }]
     }
   }

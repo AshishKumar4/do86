@@ -154,6 +154,17 @@ export const CATALOG: Record<string, CatalogEntry> = {
     boot: "disk",
     disk: bucket("TinyCore-11.0.iso"),
   },
+  slax: {
+    ...pc,
+    name: "Slax 12",
+    description: "Debian 12 with the Fluxbox desktop, a browser and apt. Takes long to boot without a snapshot.",
+    group: "Linux",
+    memoryMb: 512,
+    videoMemoryMb: 16,
+    acpi: true,
+    boot: "cdrom",
+    cdrom: bucket("slax-32bit-debian-12.2.0.iso"),
+  },
   slitaz: {
     ...pc,
     name: "SliTaz",

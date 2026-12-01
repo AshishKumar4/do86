@@ -3,53 +3,122 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>do86</title>
+    <title>do86: x86 PCs in Durable Objects</title>
+    <meta name="description" content="Start an x86 PC in a Cloudflare Durable Object and use it in this tab." />
+    <link rel="icon" href="/logo.svg" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
-  <body>
-    <div class="home">
-      <div class="brand">
-        <h1>do86</h1>
-        <p>x86 PCs that run inside Cloudflare Durable Objects</p>
-      </div>
+  <body class="home">
+    <header class="top">
+      <a class="logo" href="/"><img src="/logo.svg" alt="do86" /></a>
+      <nav>
+        <a href="#systems">Systems</a>
+        <a href="#own">Your own image</a>
+        <a href="#how">How it works</a>
+        <a href="https://github.com/AshishKumar4/do86">Source</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div class="hero-text">
+          <h1>A whole PC in a <span>Durable Object</span></h1>
+          <p>
+            Pick a system. It boots on Cloudflare, shows its screen in this tab, and is still there when you come
+            back. No containers and no VMs behind it: the processor is emulated in WebAssembly.
+          </p>
+          <div class="hero-actions" id="hero-actions"></div>
+          <ul class="facts">
+            <li><b id="fact-systems"></b> systems</li>
+            <li><b>3.5 GB</b> of guest memory</li>
+            <li><b>1 s</b> to continue a saved machine</li>
+          </ul>
+        </div>
+        <figure class="monitor" id="hero-monitor"></figure>
+      </section>
 
       <section id="mine" hidden>
         <h2>Your machines</h2>
-        <div class="grid" id="mine-grid"></div>
+        <div class="mine" id="mine-list"></div>
       </section>
 
-      <div id="catalog"></div>
-
-      <h2>Boot your own image</h2>
-      <form class="card custom" id="custom">
-        <label class="wide">
-          Image URL (https, with range requests)
-          <input name="url" type="url" placeholder="https://example.com/disk.img" required />
-        </label>
-        <label>
-          Attach as
-          <select name="drive">
-            <option value="cdrom">CD-ROM</option>
-            <option value="disk">Hard disk</option>
-            <option value="floppy">Floppy</option>
-          </select>
-        </label>
-        <label>
-          Memory (MB)
-          <input name="memory" type="number" value="256" required />
-        </label>
-        <div class="row">
-          <button class="primary" type="submit">Launch</button>
-          <span class="error" id="custom-error"></span>
+      <section id="systems">
+        <div class="section-head">
+          <h2>Systems</h2>
+          <input id="search" type="search" placeholder="Search" aria-label="Search systems" />
         </div>
-      </form>
+        <div class="chips" id="groups" role="group" aria-label="Kind of system"></div>
+        <div class="systems" id="catalog"></div>
+        <p class="empty" id="no-match" hidden>No system matches.</p>
+      </section>
 
-      <div class="footer">
-        Each machine is one Durable Object. Its memory and disks live in the object's SQLite database,<br />
-        so a machine continues where it stopped.
-        <a href="https://github.com/AshishKumar4/do86">Source</a>
-      </div>
-    </div>
+      <section id="own">
+        <h2>Your own image</h2>
+        <form class="own" id="custom">
+          <p>
+            Boot a floppy, CD or disk image from any HTTPS server that answers range requests. The image is read as
+            the machine reads it and is never changed.
+          </p>
+          <label class="wide">
+            Image URL
+            <input name="url" type="url" placeholder="https://example.com/system.iso" required />
+          </label>
+          <label>
+            Attach as
+            <select name="drive">
+              <option value="cdrom">CD-ROM</option>
+              <option value="disk">Hard disk</option>
+              <option value="floppy">Floppy</option>
+            </select>
+          </label>
+          <label>
+            Memory (MB)
+            <input name="memory" type="number" value="256" required />
+          </label>
+          <label>
+            Processors
+            <input name="cpus" type="number" value="1" required />
+          </label>
+          <label class="check"><input name="acpi" type="checkbox" checked /> ACPI</label>
+          <div class="row">
+            <button class="primary" type="submit">Start</button>
+            <span class="error" id="custom-error" role="alert"></span>
+          </div>
+        </form>
+      </section>
+
+      <section id="how">
+        <h2>How it works</h2>
+        <div class="how">
+          <article>
+            <h3>One object, one machine</h3>
+            <p>
+              Each machine is a Durable Object. The emulator runs inside it as loaded code, with 64 MB of the guest's
+              memory at hand and the rest paged from the object's SQLite database.
+            </p>
+          </article>
+          <article>
+            <h3>Nothing is lost</h3>
+            <p>
+              Memory, devices and disks are saved together about once a minute and when you leave. Close the tab, come
+              back tomorrow, and the cursor is where you left it.
+            </p>
+          </article>
+          <article>
+            <h3>Compiled as it goes</h3>
+            <p>
+              Hot code of the guest becomes WebAssembly. A Worker cannot compile at run time, so the machine reloads
+              its emulator with the code that earlier runs produced. Machines of one kind share it.
+            </p>
+          </article>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      Built on <a href="https://github.com/AshishKumar4/stratum">Stratum</a>, a fork of
+      <a href="https://github.com/copy/v86">v86</a>.
+    </footer>
     <script type="module" src="/index.js"></script>
   </body>
 </html>

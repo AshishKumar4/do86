@@ -63,6 +63,15 @@ export async function nameOf(id: string): Promise<string | null> {
   return textIn(await response.json(), "spec", "name");
 }
 
+/** What a machine does now. "gone": there is none with this id. "unknown": the server did not say. */
+export async function stateOf(id: string): Promise<"running" | "saved" | "gone" | "unknown"> {
+  const response = await fetch(`/api/machines/${id}`).catch(() => null);
+  if (response?.status === 404) return "gone";
+  const answer: object | null = response?.ok ? await response.json().catch(() => null) : null;
+  if (!answer || !("running" in answer) || typeof answer.running !== "boolean") return "unknown";
+  return answer.running ? "running" : "saved";
+}
+
 export async function act(id: string, action: "save" | "sleep" | "reboot" | "optimize"): Promise<void> {
   const response = await fetch(`/api/machines/${id}/${action}`, { method: "POST" });
   if (!response.ok) throw new Error(`${action} failed (${response.status})`);

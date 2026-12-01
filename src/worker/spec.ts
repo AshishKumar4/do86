@@ -55,14 +55,26 @@ const machineSpec: z.ZodType<MachineSpec> = z.object({
 /** The body of the request that creates a machine: a system of the catalog or a description. */
 const creation = z.union([z.object({ os: z.string() }), z.object({ spec: machineSpec })]);
 
-/** The machine that a creation request asks for, or the reason why it is not valid. */
-export async function specFromRequest(request: Request): Promise<{ spec: MachineSpec } | { error: string }> {
+/**
+ * The machine that a creation request asks for, and the system of the catalog that it is (`os`),
+ * or the reason why the request is not valid.
+ */
+export async function specFromRequest(
+  request: Request,
+): Promise<{ spec: MachineSpec; os: string | null } | { error: string }> {
   const parsed = creation.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return { error: z.prettifyError(parsed.error) };
-  if ("spec" in parsed.data) return { spec: parsed.data.spec };
+  if ("spec" in parsed.data) return { spec: parsed.data.spec, os: null };
 
-  const entry = Object.hasOwn(CATALOG, parsed.data.os) ? CATALOG[parsed.data.os] : undefined;
-  if (!entry) return { error: `There is no system "${parsed.data.os}" in the catalog` };
+  const spec = catalogSpec(parsed.data.os);
+  if (!spec) return { error: `There is no system "${parsed.data.os}" in the catalog` };
+  return { spec, os: parsed.data.os };
+}
+
+/** The machine that a system of the catalog is, or null if there is none of that name. */
+export function catalogSpec(os: string): MachineSpec | null {
+  const entry = Object.hasOwn(CATALOG, os) ? CATALOG[os] : undefined;
+  if (!entry) return null;
   const { description: _description, group: _group, ...spec } = entry;
-  return { spec };
+  return spec;
 }

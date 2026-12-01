@@ -11,6 +11,13 @@ export interface ImageBucket {
 
 export type Decompress = (decompressedSize: number, compressed: Uint8Array) => ArrayBuffer;
 
+/**
+ * Requests for a piece of an image by URL do not use Cloudflare's cache. For two images of more
+ * than 1 GB, a range request from the engine got the whole image (status 200), where the same
+ * request from outside Cloudflare got the range (measured 2026-11-30).
+ */
+const PAST_THE_CACHE: RequestInit = { cache: "no-store" };
+
 /** The largest piece of an image that is read in one request. */
 export const MAX_READ_BYTES = 4 * 1024 * 1024;
 /** The largest image that is loaded into memory as a whole: a kernel or its initial ramdisk. */
@@ -37,7 +44,7 @@ export class Media {
       case "bucket":
         return this.bucket.size(source.key);
       case "url": {
-        const response = await fetch(source.url, { headers: { Range: "bytes=0-0" } });
+        const response = await fetch(source.url, { ...PAST_THE_CACHE, headers: { Range: "bytes=0-0" } });
         await response.body?.cancel();
         const total = response.headers.get("Content-Range")?.split("/")[1];
         if (response.status !== 206 || total === undefined || !/^\d+$/.test(total)) {
@@ -91,7 +98,7 @@ export class Media {
       case "bucket":
         return new Uint8Array(await this.bucket.read(source.key, offset, length));
       case "url": {
-        const response = await fetch(source.url, { headers: { Range: `bytes=${offset}-${offset + length - 1}` } });
+        const response = await fetch(source.url, { ...PAST_THE_CACHE, headers: { Range: `bytes=${offset}-${offset + length - 1}` } });
         const range = response.headers.get("Content-Range") ?? "";
         if (response.status !== 206 || !range.startsWith(`bytes ${offset}-`)) {
           await response.body?.cancel();

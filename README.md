@@ -23,6 +23,8 @@ The emulator is [Stratum](https://github.com/AshishKumar4/stratum), my fork of
   to the outside.
 - Checkpoints. Memory, devices and disks are saved together about once a minute, and when
   nobody is connected. A machine that Cloudflare evicts continues from its last checkpoint.
+- Snapshots. A system that has booted once can be published. A new machine of that system
+  continues from there, a few seconds after you start it, where booting takes minutes.
 
 ## How it works
 
@@ -40,18 +42,27 @@ the emulator produces WebAssembly. So the Durable Object loads the emulator as a
 the Worker Loader, together with the modules that the JIT generated in earlier runs. The JIT
 generates the same module for the same code again and finds it by its hash. Modules that it
 does not find are collected, and the engine is loaded again with them: the machine is saved,
-the facet is replaced, and the machine continues. Machines that boot the same images share
-their modules.
+its Durable Object starts again with the new modules, and the machine continues. That takes a
+second or two, waits for a moment in which you do not type, and leaves the screen as it is.
+Machines that boot the same images share their modules.
 
 **The engine has no clock.** In a facet the time stands still while code runs. The Durable
-Object that owns the machine waits while the engine computes, so it knows the time, and it tells
-the engine in a loop of calls. Between two of them the clock of the guest follows the number of
-instructions that it executed.
+Object that owns the machine waits while the engine computes, so it knows the time. It calls the
+engine once for every turn of the guest, about 8 ms of execution, and tells it the time with
+each call. Within a turn the clock of the guest follows the instructions that it executes, at
+the speed that the calls show. A machine that is not called stands still.
 
 **Storage is one table of 64 KiB blocks** with two rows per block. A write never touches the row
 of the last checkpoint, and a checkpoint is one small write that makes all blocks since the
 last one count. After a crash the machine has its memory, its devices and its disks from the
 same moment.
+
+**A checkpoint does not stop the machine for long.** Most of the memory that changed is written
+while the machine runs. Then it stands still for the rest and for the devices.
+
+**A snapshot is a checkpoint in the bucket.** It holds the memory, the device state and the disk
+blocks that the guest wrote, in parts of 4 MB under a revision of its own. A new machine copies
+the parts into its database and commits them as its first checkpoint.
 
 **The screen** is compared with what the browsers have, in tiles, and only the tiles that
 changed are sent.
@@ -98,6 +109,16 @@ bun run deploy:staging       # builds and deploys the default environment of wra
 bun scripts/e2e.ts <host>    # boots every system on the deployment and checks what it does
 ```
 
+To publish snapshots, give the Worker a secret and run the test with it. Every system that
+boots is published as the snapshot of its kind:
+
+```sh
+bunx wrangler secret put ADMIN_TOKEN
+DO86_ADMIN_TOKEN=<the same> bun scripts/e2e.ts <host> --only boot --publish
+```
+
+Snapshots belong to one build of the emulator. After a change to Stratum, publish them again.
+
 `wrangler.jsonc` names my domain and bucket. Change them to yours.
 
 To change the emulator, clone Stratum next to this repository and run `bun scripts/vendor.ts`.
@@ -119,7 +140,9 @@ It builds Stratum and copies the result to `vendor/stratum`.
 - The emulator is a 32-bit PC. Systems that need a 64-bit processor do not run.
 - The guest is slower than in a browser: a Durable Object has one thread, and the JIT only runs
   code that an earlier run has generated.
-- A machine is sometimes reset in its first minute and starts again. I have not found the cause.
+- Cloudflare moves an engine that computes hard to another process, once, seconds after it
+  starts to. The machine goes back to its last save, a few seconds old, and continues after a
+  second or two. The screen stays as it is meanwhile.
 - The clock of a guest can be a few percent off.
 - TCP connections from outside (`nc host port`, then the name of a machine) need a Spectrum
   application that points at the Worker. Without one, the code for it is there and nothing

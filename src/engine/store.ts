@@ -79,8 +79,26 @@ export class BlockStore {
     }
   }
 
-  /** Fill `into` with the block. Returns false if there is none. */
-  read(kind: number, id: number, into: Uint8Array): boolean {
+  /** All blocks. `fromImage`: the block was kept with writeBase and belongs to no checkpoint. */
+  *blocks(): IterableIterator<{ kind: number; id: number; fromImage: boolean }> {
+    for (const [block, version] of this.versions) {
+      yield { kind: Math.floor(block / IDS_PER_KIND), id: block % IDS_PER_KIND, fromImage: version.epoch === 0 };
+    }
+  }
+
+  /** A block as it is stored: without bytes if it is all zeros. */
+  stored(kind: number, id: number): Uint8Array {
+    const block = kind * IDS_PER_KIND + id;
+    const version = this.versions.get(block);
+    if (!version) throw new Error(`There is no block ${kind}/${id}`);
+    const { data } = this.sql
+      .exec<{ data: ArrayBuffer }>("SELECT data FROM blocks WHERE key = ?", block * SLOTS + version.slot)
+      .one();
+    return new Uint8Array(data);
+  }
+
+  /** Fill `into` with the block, from `offset` in it on. Returns false if there is none. */
+  read(kind: number, id: number, into: Uint8Array, offset = 0): boolean {
     const block = kind * IDS_PER_KIND + id;
     const version = this.versions.get(block);
     if (!version) return false;
@@ -88,15 +106,18 @@ export class BlockStore {
     const { data } = this.sql
       .exec<{ data: ArrayBuffer }>("SELECT data FROM blocks WHERE key = ?", block * SLOTS + version.slot)
       .one();
-    if (data.byteLength === 0) {
-      into.fill(0);
-    } else {
-      into.set(new Uint8Array(data));
-    }
+    // A block of zeros is stored without bytes, and the last block of the device state is short
+    const from = Math.min(offset, data.byteLength);
+    const stored = Math.min(into.length, data.byteLength - from);
+    into.set(new Uint8Array(data, from, stored));
+    into.fill(0, stored);
     return true;
   }
 
-  /** Blocks are BLOCK_SIZE long, except that the last block of something may be shorter. */
+  /**
+   * Blocks are BLOCK_SIZE long, except that the last block of something may be shorter and a
+   * block of zeros may come without bytes.
+   */
   write(kind: number, id: number, bytes: Uint8Array): void {
     const block = kind * IDS_PER_KIND + id;
     const version = this.versions.get(block);

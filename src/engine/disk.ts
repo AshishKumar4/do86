@@ -23,6 +23,8 @@ export class Disk implements DiskBuffer {
   private busy = 0;
   private idle: Array<() => void> = [];
   private failed = false;
+  /** Where a block that is written in part is put together. */
+  private readonly scratch = new Uint8Array(BLOCK_SIZE);
 
   constructor(
     private readonly store: BlockStore,
@@ -112,14 +114,19 @@ export class Disk implements DiskBuffer {
 
   /** Write the part of `data`, which starts at `start`, that lies in the blocks `first` to `last`. */
   private writeBlocks(start: number, data: Uint8Array, first: number, last: number): void {
-    const scratch = new Uint8Array(BLOCK_SIZE);
+    const scratch = this.scratch;
     for (let block = first; block <= last; block++) {
       const blockStart = block * BLOCK_SIZE;
       const from = Math.max(start, blockStart);
       const to = Math.min(start + data.length, blockStart + BLOCK_SIZE);
-      if (to - from < BLOCK_SIZE && !this.store.read(this.kind, block, scratch)) scratch.fill(0);
-      scratch.set(data.subarray(from - start, to - start), from - blockStart);
-      this.store.write(this.kind, block, scratch);
+      const written = data.subarray(from - start, to - start);
+      if (written.length === BLOCK_SIZE) {
+        this.store.write(this.kind, block, written);
+      } else {
+        if (!this.store.read(this.kind, block, scratch)) scratch.fill(0);
+        scratch.set(written, from - blockStart);
+        this.store.write(this.kind, block, scratch);
+      }
     }
   }
 
@@ -147,13 +154,12 @@ export class Disk implements DiskBuffer {
 
   private assemble(start: number, length: number): Uint8Array<ArrayBuffer> {
     const data = new Uint8Array(length);
-    const scratch = new Uint8Array(BLOCK_SIZE);
     for (let block = Math.floor(start / BLOCK_SIZE); block * BLOCK_SIZE < start + length; block++) {
       const blockStart = block * BLOCK_SIZE;
       const from = Math.max(start, blockStart);
       const to = Math.min(start + length, blockStart + BLOCK_SIZE);
-      if (!this.store.read(this.kind, block, scratch)) scratch.fill(0);
-      data.set(scratch.subarray(from - blockStart, to - blockStart), from - start);
+      // A block that the store does not have reads as zeros, which `data` has there
+      this.store.read(this.kind, block, data.subarray(from - start, to - start), from - blockStart);
     }
     return data;
   }
@@ -181,8 +187,11 @@ export class Disk implements DiskBuffer {
     }
   }
 
-  /** Read the block and the ones after it from the image into the store. */
-  private fetchAround(block: number): Promise<void> {
+  /**
+   * Read the block and the ones after it from the image into the store. `ahead`: where the guest
+   * reads on from the last read, the part after this one is read too, before the guest asks.
+   */
+  private fetchAround(block: number, ahead = true): Promise<void> {
     // Blocks that are being read or that the guest has written are left alone
     const inFlight = this.fetches.get(block);
     if (inFlight) return inFlight;
@@ -191,10 +200,13 @@ export class Disk implements DiskBuffer {
     let first = block;
     let count: number;
 
+    let next = -1;
     if (unitBlocks >= 1) {
       // The image is read in parts of a fixed size
       first = block - (block % unitBlocks);
       count = unitBlocks;
+      if (ahead && first === this.nextSequentialBlock && first + count < this.blockCount) next = first + count;
+      this.nextSequentialBlock = first + count;
     } else {
       this.readAhead =
         block === this.nextSequentialBlock ? Math.min(this.readAhead * 2, READ_AHEAD_MAX) : READ_AHEAD_MIN;
@@ -236,6 +248,14 @@ export class Disk implements DiskBuffer {
       });
 
     for (let i = 0; i < count; i++) this.fetches.set(first + i, fetch);
+    if (next >= 0 && !this.isLocal(next)) {
+      // The disk is busy until the part is in the store: nothing else may take the store over
+      // before. A part that cannot be read fails the read that needs it, not this one
+      this.busy++;
+      void this.fetchAround(next, false)
+        .catch(() => {})
+        .finally(() => this.finish());
+    }
     return fetch;
   }
 }

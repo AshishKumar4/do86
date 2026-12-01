@@ -1,0 +1,140 @@
+// A snapshot is the checkpoint of a machine that has booted, kept as objects in the bucket. A
+// new machine of the same kind copies it and continues from there, which takes seconds where
+// booting takes minutes.
+//
+// It holds the memory, the video memory, the device state and the disk blocks that the guest
+// wrote. Disk blocks that came from an image are not in it: a machine reads them from the image
+// when it needs them, as always.
+//
+// Every publication is a revision of its own. The manifest names the revision that new machines
+// continue from, and it is replaced only when all parts of a new revision are in the bucket.
+
+import { BLOCK_SIZE, Kind, SYNC_BYTES, type BlockStore } from "./store";
+
+export interface SnapshotManifest {
+  revision: string;
+  /** The machine that it was taken from, as JSON. Only the same machine can continue from it. */
+  spec: string;
+  stateBytes: number;
+  clockMs: number;
+  parts: number;
+  blocks: number;
+  bytes: number;
+}
+
+/** The snapshots of one build of the emulator in the bucket, implemented by the worker (src/worker/images.ts). */
+export interface SnapshotBucket {
+  /** The manifest of the revision that was published last, or null if there is none. */
+  snapshotManifest(name: string): Promise<SnapshotManifest | null>;
+  snapshotPart(name: string, revision: string, index: number): Promise<ArrayBuffer>;
+  putSnapshotPart(name: string, revision: string, index: number, data: Uint8Array): Promise<void>;
+  /** Make the revision of the manifest the one that new machines continue from. */
+  putSnapshotManifest(name: string, manifest: SnapshotManifest): Promise<void>;
+}
+
+// A part: the number of blocks, then for each its kind, id and length, then the data of all.
+// A block of zeros has length 0.
+const PART_BYTES = 4 * 1024 * 1024;
+const ENTRY_BYTES = 9;
+/** Parts are fetched this many at a time. */
+const PARTS_IN_FLIGHT = 4;
+/** The kinds of blocks that a part may hold: memory, video memory, device state, four drives. */
+const KINDS = new Set<number>([Kind.ram, Kind.video, Kind.state, Kind.disk, Kind.disk + 1, Kind.disk + 2, Kind.disk + 3]);
+
+function encodePart(blocks: Array<{ kind: number; id: number; data: Uint8Array }>): Uint8Array<ArrayBuffer> {
+  const header = 4 + blocks.length * ENTRY_BYTES;
+  const part = new Uint8Array(header + blocks.reduce((sum, block) => sum + block.data.length, 0));
+  const view = new DataView(part.buffer);
+  view.setUint32(0, blocks.length, true);
+  let at = header;
+  blocks.forEach((block, i) => {
+    const entry = 4 + i * ENTRY_BYTES;
+    view.setUint8(entry, block.kind);
+    view.setUint32(entry + 1, block.id, true);
+    view.setUint32(entry + 5, block.data.length, true);
+    part.set(block.data, at);
+    at += block.data.length;
+  });
+  return part;
+}
+
+/**
+ * Write the checkpoint that the store holds to the bucket as a new revision, and return its
+ * manifest without the fields of the checkpoint. Nothing may write to the store meanwhile.
+ */
+export async function exportSnapshot(
+  store: BlockStore,
+  bucket: SnapshotBucket,
+  name: string,
+): Promise<Pick<SnapshotManifest, "revision" | "parts" | "blocks" | "bytes">> {
+  const revision = crypto.randomUUID();
+  let parts = 0;
+  let blocks = 0;
+  let bytes = 0;
+  let pending: Array<{ kind: number; id: number; data: Uint8Array }> = [];
+  let pendingBytes = 0;
+  const flush = async () => {
+    if (pending.length === 0) return;
+    await bucket.putSnapshotPart(name, revision, parts++, encodePart(pending));
+    pending = [];
+    pendingBytes = 0;
+  };
+
+  for (const { kind, id, fromImage } of store.blocks()) {
+    if (kind >= Kind.disk && fromImage) continue;
+    const data = store.stored(kind, id);
+    pending.push({ kind, id, data });
+    pendingBytes += data.length;
+    blocks++;
+    bytes += data.length;
+    if (pendingBytes >= PART_BYTES) await flush();
+  }
+  await flush();
+  return { revision, parts, blocks, bytes };
+}
+
+/**
+ * Copy a snapshot into a store that has no checkpoint. The blocks are written like any others:
+ * they count once the caller commits, and a copy that does not get that far is rolled back.
+ * Throws if the snapshot is not what its manifest says. `progress` gets the fraction that is done.
+ */
+export async function importSnapshot(
+  store: BlockStore,
+  bucket: SnapshotBucket,
+  name: string,
+  manifest: SnapshotManifest,
+  progress: (fraction: number) => void,
+): Promise<void> {
+  let blocks = 0;
+  for (let first = 0; first < manifest.parts; first += PARTS_IN_FLIGHT) {
+    const count = Math.min(PARTS_IN_FLIGHT, manifest.parts - first);
+    const fetched = await Promise.all(
+      Array.from({ length: count }, (_, i) => bucket.snapshotPart(name, manifest.revision, first + i)),
+    );
+    for (const buffer of fetched) {
+      const part = new Uint8Array(buffer);
+      const view = new DataView(buffer);
+      const blockCount = part.length >= 4 ? view.getUint32(0, true) : 0;
+      let at = 4 + blockCount * ENTRY_BYTES;
+      if (blockCount === 0 || at > part.length) throw new Error(`A part of the snapshot ${name} is damaged`);
+      for (let i = 0; i < blockCount; i++) {
+        const entry = 4 + i * ENTRY_BYTES;
+        const kind = view.getUint8(entry);
+        const length = view.getUint32(entry + 5, true);
+        if (!KINDS.has(kind) || length > BLOCK_SIZE || at + length > part.length) {
+          throw new Error(`A part of the snapshot ${name} is damaged`);
+        }
+        store.write(kind, view.getUint32(entry + 1, true), part.subarray(at, at + length));
+        at += length;
+        blocks++;
+        if (store.unsyncedBytes >= SYNC_BYTES) await store.sync();
+      }
+    }
+    progress((first + count) / manifest.parts);
+  }
+  const stateBlocks = Math.ceil(manifest.stateBytes / BLOCK_SIZE);
+  const hasState = Array.from({ length: stateBlocks }, (_, id) => store.has(Kind.state, id)).every(Boolean);
+  if (blocks !== manifest.blocks || stateBlocks === 0 || !hasState) {
+    throw new Error(`The snapshot ${name} is not complete`);
+  }
+}

@@ -30,11 +30,18 @@ await cp(`${vendor}/v86.wasm`, `${engine}/v86.bin`);
 await cp(`${vendor}/seabios.bin`, `${engine}/seabios.bin`);
 await cp(`${vendor}/vgabios.bin`, `${engine}/vgabios.bin`);
 
-const hash = createHash("sha256");
-for (const file of ["engine.txt", "v86.bin", "seabios.bin", "vgabios.bin"]) {
-  hash.update(await Bun.file(`${engine}/${file}`).bytes());
+async function digest(files: string[]): Promise<string> {
+  const hash = createHash("sha256");
+  for (const file of files) hash.update(await Bun.file(file).bytes());
+  return hash.digest("hex").slice(0, 16);
 }
-await Bun.write(`${engine}/manifest.json`, JSON.stringify({ id: hash.digest("hex").slice(0, 16) }));
+await Bun.write(
+  `${engine}/manifest.json`,
+  JSON.stringify({
+    id: await digest(["engine.txt", "v86.bin", "seabios.bin", "vgabios.bin"].map((file) => `${engine}/${file}`)),
+    emulator: await digest(["libv86.mjs", "v86.wasm", "seabios.bin", "vgabios.bin"].map((file) => `${vendor}/${file}`)),
+  }),
+);
 
 await build({
   entryPoints: [`${root}src/client/index.ts`, `${root}src/client/machine.ts`],
@@ -45,6 +52,7 @@ await build({
   minify: true,
   logLevel: "warning",
 });
-for (const file of ["index.html", "machine.html", "styles.css"]) {
-  await cp(`${root}src/client/${file}`, `${client}/${file}`);
+for (const file of ["index.html", "machine.html", "styles.css", "shots"]) {
+  await cp(`${root}src/client/${file}`, `${client}/${file}`, { recursive: true });
 }
+await cp(`${root}logo.svg`, `${client}/logo.svg`);

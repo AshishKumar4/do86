@@ -5,21 +5,24 @@
 import { DurableObject } from "cloudflare:workers";
 import type { MachineSpec } from "../shared/catalog";
 import {
+  type ClientMessage,
   decodeClientMessage,
   encodeServerMessage,
   type MachineState,
   type ServerMessage,
   type Stats,
 } from "../shared/protocol";
-import { SYNC_INTERVAL_MS } from "./clock";
 import type { JitUnit } from "./jit";
 import type { ImageBucket } from "./media";
-import { Machine } from "./vm";
+import type { SnapshotBucket, SnapshotManifest } from "./snapshot";
+import { Machine, STANDING_MS } from "./vm";
 
 export type { JitUnit };
 
+export type { SnapshotManifest };
+
 interface Env {
-  IMAGES: ImageBucket;
+  IMAGES: ImageBucket & SnapshotBucket;
 }
 
 /** What the worker needs to know to look after the machine. */
@@ -28,6 +31,8 @@ export interface Report {
   detail: string;
   /** Browsers and TCP connections that are attached. */
   clients: number;
+  /** How long no keyboard, mouse or serial input has come in, in milliseconds. */
+  inputIdleMs: number;
   stats: Stats | null;
 }
 
@@ -60,6 +65,8 @@ export class Engine extends DurableObject<Env> {
   private readonly viewers = new Set<Viewer>();
   private readonly serialListeners = new Set<(data: Uint8Array) => void>();
   private tcpConnections = 0;
+  /** When input last came in, on the clock of the machine. */
+  private lastInputAt = 0;
   private serialHistory = new Uint8Array(0);
 
   private lastFrameAt = 0;
@@ -80,17 +87,28 @@ export class Engine extends DurableObject<Env> {
     });
   }
 
-  /** Boot the machine or continue it from its checkpoint. Does nothing if it runs. */
-  start(spec: MachineSpec, generation: number): Promise<void> {
-    return this.exclusive(() => this.boot(spec, generation, false));
+  /**
+   * Boot the machine or continue it: from its checkpoint, or from the snapshot `snapshot` if it
+   * has none. Does nothing if it runs.
+   */
+  start(spec: MachineSpec, generation: number, snapshot: string | null): Promise<void> {
+    return this.exclusive(() => this.boot(spec, generation, false, snapshot));
   }
 
   /**
-   * The real time, which an engine cannot read for itself (see Clock). Resolves when the machine
-   * wants to be told the time again.
+   * Save the machine and publish the checkpoint as the snapshot `name`. The machine continues
+   * afterwards. Returns the manifest, or null if no machine runs.
+   */
+  publish(name: string): Promise<SnapshotManifest | null> {
+    return this.exclusive(async () => (await this.machine?.publish(this.env.IMAGES, name)) ?? null);
+  }
+
+  /**
+   * One turn of the guest (Machine.turn). `realNow` is the real time, which an engine cannot
+   * read for itself (see Clock). The object that owns the machine calls this again and again.
    */
   tick(realNow: number): Promise<void> {
-    return this.machine?.sync(realNow) ?? scheduler.wait(SYNC_INTERVAL_MS);
+    return this.machine?.turn(realNow) ?? scheduler.wait(STANDING_MS);
   }
 
   /** Save the machine. It continues to run afterwards. */
@@ -116,7 +134,7 @@ export class Engine extends DurableObject<Env> {
     return this.exclusive(async () => {
       const failed = this.state === "failed";
       await this.halt(true);
-      await this.boot(spec, generation, failed);
+      await this.boot(spec, generation, failed, null);
     });
   }
 
@@ -125,6 +143,7 @@ export class Engine extends DurableObject<Env> {
       state: this.state,
       detail: this.detail,
       clients: this.viewers.size + this.tcpConnections,
+      inputIdleMs: this.machine ? this.machine.now() - this.lastInputAt : 0,
       stats: this.stats(),
     };
   }
@@ -165,7 +184,7 @@ export class Engine extends DurableObject<Env> {
   /** The serial port as a pair of byte streams, for a TCP connection. */
   serial(input: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
     return this.attach(input, {
-      deliver: (data) => this.machine?.input({ type: "serial", data }),
+      deliver: (data) => this.input({ type: "serial", data }),
       // The port has no end: the connection lasts until the client gives it up
       inputEnded: () => {},
       listen: (emit) => {
@@ -269,7 +288,12 @@ export class Engine extends DurableObject<Env> {
     return result;
   }
 
-  private async boot(spec: MachineSpec, generation: number, fresh: boolean): Promise<void> {
+  private async boot(
+    spec: MachineSpec,
+    generation: number,
+    fresh: boolean,
+    snapshot: string | null,
+  ): Promise<void> {
     if (this.machine) {
       if (this.state !== "failed") return;
       // Nothing of a machine that failed is saved: it starts again from its last checkpoint
@@ -290,9 +314,10 @@ export class Engine extends DurableObject<Env> {
             this.broadcast({ type: "pointer", absolute });
           },
           turn: () => this.afterTurn(),
-          poweredOff: () => void this.powerOff(),
+          poweredOff: (machine) => void this.powerOff(machine),
         },
         fresh,
+        snapshot,
       );
     } catch (error) {
       this.setStatus("failed", error instanceof Error ? error.message : String(error));
@@ -300,6 +325,7 @@ export class Engine extends DurableObject<Env> {
     }
     this.lastFrameAt = 0;
     this.lastStatsAt = 0;
+    this.lastInputAt = this.machine.now();
     // The screen is a new one
     for (const viewer of this.viewers) viewer.stale = true;
   }
@@ -315,9 +341,10 @@ export class Engine extends DurableObject<Env> {
   }
 
   /** The guest switched itself off. */
-  private powerOff(): Promise<void> {
+  private powerOff(machine: Machine): Promise<void> {
     return this.exclusive(async () => {
-      if (await this.halt(true)) {
+      // A reboot that waited in the queue has replaced the guest that switched itself off
+      if (this.machine === machine && (await this.halt(true))) {
         this.setStatus("stopped", "The system switched itself off. Its disks are saved.");
       }
     });
@@ -341,8 +368,14 @@ export class Engine extends DurableObject<Env> {
       case "alive":
         break;
       default:
-        this.machine?.input(message);
+        this.input(message);
     }
+  }
+
+  private input(message: ClientMessage): void {
+    if (!this.machine) return;
+    this.lastInputAt = this.machine.now();
+    this.machine.input(message);
   }
 
   /**

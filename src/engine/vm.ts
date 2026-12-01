@@ -4,12 +4,13 @@
 import { V86, type CPU, type TCPConnection } from "../../vendor/stratum/libv86.mjs";
 import type { MachineSpec, MediaSource } from "../shared/catalog";
 import { statsFrom, type ClientMessage, type MachineState, type Stats } from "../shared/protocol";
-import { Clock, SYNC_INTERVAL_MS } from "./clock";
+import { Clock } from "./clock";
 import { Disk } from "./disk";
 import { Display } from "./display";
 import { Jit } from "./jit";
 import { Media, type ImageBucket } from "./media";
 import { Network } from "./network";
+import { exportSnapshot, importSnapshot, type SnapshotBucket, type SnapshotManifest } from "./snapshot";
 import { BLOCK_SIZE, BlockStore, Kind, SYNC_BYTES } from "./store";
 import seabios from "./seabios.bin";
 import vgabios from "./vgabios.bin";
@@ -21,27 +22,26 @@ import v86Wasm from "./v86.wasm";
  */
 const RAM_POOL_BYTES = 64 * 1024 * 1024;
 
-/** A turn runs the guest for about this long before other events get their chance. */
-const TURN_MS = 6;
-const TURN_INSTRUCTIONS_MIN = 2_000;
-const TURN_INSTRUCTIONS_MAX = 1_000_000;
+/** A call for a turn of a machine that does not run is answered after this long. */
+export const STANDING_MS = 30;
+/** Input that arrives while the machine is saved is kept up to this many messages. */
+const HELD_INPUT_MAX = 256;
 /**
  * The sleep of a guest that has nothing to do. Devices wake it earlier. A timer shorter than a
  * millisecond would fire at once without the clock moving, and the guest would wait forever.
  */
-/** Input that arrives while the machine is saved is kept up to this many messages. */
-const HELD_INPUT_MAX = 256;
 const IDLE_MS_MIN = 1;
 const IDLE_MS_MAX = 100;
-/**
- * A guest that executes without a pause gets one of a millisecond after this many turns. Turns
- * that follow each other at once leave no time to the Durable Object that owns the machine: it
- * would not learn that the machine wants the time, and its alarm would be late.
- */
-const TURNS_BETWEEN_PAUSES = Math.round(SYNC_INTERVAL_MS / TURN_MS);
 
 /** A checkpoint is written in steps of this many blocks, each made durable before the next. */
 const SAVE_STEP_BLOCKS = SYNC_BYTES / BLOCK_SIZE;
+/**
+ * A save writes memory while the machine runs until this little of it is left unsaved, and
+ * gives up on a guest that changes memory as fast as it is written after this many times the
+ * amount that was unsaved at the start.
+ */
+const SAVE_STILL_EXTENTS = 32;
+const SAVE_AHEAD_PASSES = 2;
 
 const BOOT_ORDER = { cdrom: 0x123, disk: 0x312, floppy: 0x321 } as const;
 
@@ -50,6 +50,8 @@ const DRIVES = ["floppy", "cdrom", "disk", "sata"] as const;
 type Drive = (typeof DRIVES)[number];
 
 const CHECKPOINT = "checkpoint";
+/** Where the revision of a snapshot is noted that the machine could not continue from. */
+const REJECTED_SNAPSHOT = "snapshot-rejected";
 
 interface Checkpoint {
   /** The machine it was taken from; it cannot be restored into another. */
@@ -59,6 +61,11 @@ interface Checkpoint {
   clockMs: number;
   /** The guest switched itself off: its disks are kept and it boots again. */
   poweredOff: boolean;
+  /**
+   * The revision of the snapshot that this checkpoint was copied from. The machine has not
+   * continued from it yet: its own first save replaces the record.
+   */
+  snapshot?: string;
 }
 
 export interface MachineEvents {
@@ -67,8 +74,8 @@ export interface MachineEvents {
   pointer(absolute: boolean): void;
   /** A turn ended: the screen may have changed. */
   turn(): void;
-  /** The guest switched itself off. */
-  poweredOff(): void;
+  /** The guest of `machine` switched itself off. */
+  poweredOff(machine: Machine): void;
 }
 
 export class Machine {
@@ -79,16 +86,18 @@ export class Machine {
   private readonly clock: Clock;
 
   private resume: (() => void) | null = null;
-  private idleMs = 0;
-  private timer: NodeJS.Timeout | undefined = undefined;
-  private inTurn = false;
+  /** Until when, by the clock of the machine, the guest has nothing to do. */
+  private idleUntil = 0;
   private turns = 0;
-  private turnsSincePause = 0;
-  /** Answers the one who told the time last, when the machine wants to be told again. */
-  private askForTime: (() => void) | null = null;
+  /** The call for a turn that is in progress. */
+  private turning: Promise<void> | null = null;
+  /** Ends the sleep of an idle guest early. */
+  private wake: (() => void) | null = null;
 
   /** A checkpoint that is in progress. */
   private saving: Promise<void> | null = null;
+  /** The guest has switched itself off. Only its disks are saved from here. */
+  private poweringOff = false;
   private serialOut: number[] = [];
   private heldInput: ClientMessage[] = [];
   private checkpoints = 0;
@@ -113,28 +122,40 @@ export class Machine {
   }
 
   /**
-   * Boot the machine, or continue it from its last checkpoint. `fresh`: boot it with the disks
-   * of its last checkpoint and nothing else.
+   * Boot the machine, or continue it from its last checkpoint. A machine that has none continues
+   * from the snapshot `snapshot`, if there is one of the same machine. `fresh`: boot it with the
+   * disks of its last checkpoint and nothing else.
    */
   static async start(
     storage: DurableObjectStorage,
     spec: MachineSpec,
-    bucket: ImageBucket,
+    bucket: ImageBucket & SnapshotBucket,
     generation: number,
     events: MachineEvents,
     fresh: boolean,
+    snapshot: string | null,
   ): Promise<Machine> {
     const store = new BlockStore(storage);
     const media = new Media(bucket);
     const specText = JSON.stringify(spec);
 
-    const saved = store.record<Checkpoint>(CHECKPOINT);
-    const restorable = saved !== undefined && saved.spec === specText && !saved.poweredOff && !fresh;
-    if (saved && !restorable) {
+    let saved = store.record<Checkpoint>(CHECKPOINT);
+    if (!saved && !fresh && snapshot !== null) {
+      try {
+        saved = await Machine.fromSnapshot(store, bucket, snapshot, spec, events, storage.kv.get<string>(REJECTED_SNAPSHOT));
+      } catch (error) {
+        // A snapshot that cannot be used must not keep the system from booting
+        store.rollback();
+        console.error(`The snapshot ${snapshot} was not used: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    /** The checkpoint that the machine continues from. */
+    const checkpoint = saved !== undefined && saved.spec === specText && !saved.poweredOff && !fresh ? saved : null;
+    if (saved && !checkpoint) {
       // A machine that was switched off or changed keeps its disks and nothing else
       store.discard(CHECKPOINT, [Kind.ram, Kind.video, Kind.state]);
     }
-    events.status(restorable ? "restoring" : "starting", spec.name);
+    events.status(checkpoint ? "restoring" : "starting", spec.name);
 
     const parts: { display?: Display; network?: Network; machine?: Machine } = {};
     const sizes = store.record<Partial<Record<Drive, number>>>("media-sizes") ?? {};
@@ -153,7 +174,7 @@ export class Machine {
     const initrd = spec.kernel?.initrd && (await media.readAll(spec.kernel.initrd));
 
     const jit = new Jit();
-    const clock = new Clock(restorable ? saved.clockMs : 0);
+    const clock = new Clock(checkpoint?.clockMs ?? 0);
     const loaded = Promise.withResolvers<void>();
 
     const emulator = new V86({
@@ -197,14 +218,7 @@ export class Machine {
     const cpu = emulator.v86.cpu;
     if (!parts.display) throw new Error("The emulator did not create its screen");
 
-    // Instructions, and the extra work that some of them are. The memory moves when it grows
-    const instructionsAt = cpu.instruction_counter.byteOffset;
-    const extraWorkAt = cpu.get_extra_work_ptr();
-    let memory = new Uint32Array(cpu.wasm_memory.buffer);
-    clock.attach(() => {
-      if (memory.length === 0) memory = new Uint32Array(cpu.wasm_memory.buffer);
-      return (memory[instructionsAt >> 2] ?? 0) + (memory[extraWorkAt >> 2] ?? 0);
-    });
+    clock.attach(cpu);
 
     const machine = new Machine(
       emulator,
@@ -220,62 +234,146 @@ export class Machine {
     );
     parts.machine = machine;
 
-    if (restorable) {
+    if (checkpoint) {
       // Setting up the emulator may have paged memory out: none of that belongs to the checkpoint
       store.rollback();
-      const state = new Uint8Array(saved.stateBytes);
+      const state = new Uint8Array(checkpoint.stateBytes);
       for (let at = 0; at < state.length; at += BLOCK_SIZE) {
         const block = new Uint8Array(BLOCK_SIZE);
         store.read(Kind.state, at / BLOCK_SIZE, block);
         state.set(block.subarray(0, Math.min(BLOCK_SIZE, state.length - at)), at);
       }
-      await emulator.restore_state(state.buffer);
+      try {
+        await emulator.restore_state(state.buffer);
+      } catch (error) {
+        if (checkpoint.snapshot === undefined) throw error;
+        // The snapshot is not one that this emulator continues from. Nothing of it stays, and
+        // the machine boots when it is started again
+        store.discard(CHECKPOINT, [Kind.ram, Kind.video, Kind.state, ...DRIVES.map((_, index) => Kind.disk + index)]);
+        storage.kv.put(REJECTED_SNAPSHOT, checkpoint.snapshot);
+        await store.sync();
+        throw new Error(`The snapshot of ${spec.name} could not be used. Reboot the machine to boot it without.`, { cause: error });
+      }
       cpu.ram_restore_from_store(store.ids(Kind.ram));
       cpu.video_memory_restore((chunk, into) => store.read(Kind.video, chunk, into));
     }
 
     emulator.add_listener("serial0-output-byte", (byte) => machine.serialOut.push(byte));
     emulator.add_listener("vmware-absolute-mouse", (absolute) => events.pointer(absolute));
-    emulator.add_listener("acpi-power-off", () => events.poweredOff());
+    emulator.add_listener("acpi-power-off", () => {
+      // At once: a save that runs now must not take the guest for one that goes on
+      machine.poweringOff = true;
+      events.poweredOff(machine);
+    });
 
     events.status("running", spec.name);
     await emulator.run();
     return machine;
   }
 
+  /**
+   * Copy the snapshot into the store and make it the checkpoint. Returns undefined if there is
+   * none of this machine, or only the revision `rejected`, which this machine could not use.
+   */
+  private static async fromSnapshot(
+    store: BlockStore,
+    bucket: SnapshotBucket,
+    name: string,
+    spec: MachineSpec,
+    events: MachineEvents,
+    rejected: string | undefined,
+  ): Promise<Checkpoint | undefined> {
+    const specText = JSON.stringify(spec);
+    const manifest = await bucket.snapshotManifest(name);
+    if (manifest?.spec !== specText || manifest.revision === rejected) return undefined;
+    events.status("starting", `${spec.name}: copying its snapshot`);
+    await importSnapshot(store, bucket, name, manifest, (fraction) =>
+      events.status("starting", `${spec.name}: copying its snapshot, ${Math.round(fraction * 100)}%`),
+    );
+    const checkpoint: Checkpoint = {
+      spec: specText,
+      stateBytes: manifest.stateBytes,
+      clockMs: manifest.clockMs,
+      poweredOff: false,
+      snapshot: manifest.revision,
+    };
+    store.commit(CHECKPOINT, checkpoint);
+    await store.sync();
+    return checkpoint;
+  }
+
   /** Called by the emulator after each run of the cpu. */
   private yielded(idleMs: number, resume: () => void): void {
     this.resume = resume;
-    this.idleMs = idleMs;
-    // Outside a turn this is a device that has work for an idle guest
-    if (!this.inTurn && this.state === "running") this.schedule(0);
+    this.idleUntil = idleMs > 0 ? this.clock.now() + idleMs : 0;
+    // A guest that sleeps: a device has work for it
+    this.wake?.();
   }
 
-  private schedule(delayMs: number): void {
-    clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.turn(), delayMs);
+  /**
+   * One turn of the guest, at the real time `realNow` (see Clock). The machine executes only in
+   * these calls: the object that owns it waits for each, so the guest never runs unattended, and
+   * between two calls the engine is free for the browser, the network and its timers. A guest
+   * that has nothing to do sleeps in the call until a device wakes it.
+   */
+  turn(realNow: number): Promise<void> {
+    this.turning ??= this.takeTurn(realNow).finally(() => {
+      this.turning = null;
+    });
+    return this.turning;
   }
 
-  private turn(): void {
-    this.timer = undefined;
-    if (this.state !== "running" || !this.resume) return;
+  private async takeTurn(realNow: number): Promise<void> {
+    this.clock.sync(realNow);
+    const stands = () => this.state !== "running" || !this.resume || this.poweringOff;
+    if (stands()) {
+      // The time that passes says nothing about the guest
+      this.clock.interrupted();
+      return scheduler.wait(STANDING_MS);
+    }
 
-    const turnInstructions = Math.min(
-      Math.max(Math.round(this.clock.instructionsIn(TURN_MS)), TURN_INSTRUCTIONS_MIN),
-      TURN_INSTRUCTIONS_MAX,
-    );
+    const idleMs = this.idleUntil - this.clock.now();
+    if (idleMs > 0) {
+      const before = performance.now();
+      await this.sleep(Math.min(Math.max(Math.ceil(idleMs), IDLE_MS_MIN), IDLE_MS_MAX));
+      this.clock.waited(performance.now() - before);
+      if (stands()) return;
+    }
 
-    this.inTurn = true;
+    if (this.resume) this.execute(this.resume);
+    if (this.store.unsyncedBytes >= SYNC_BYTES) {
+      // Evicted memory and disk writes: the guest waits until the storage has taken them
+      this.clock.interrupted();
+      await this.store.sync();
+    }
+    this.cpu.ram_writes_synced();
+  }
+
+  private sleep(ms: number): Promise<void> {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const timer = setTimeout(resolve, ms);
+    this.wake = () => {
+      clearTimeout(timer);
+      this.wake = null;
+      resolve();
+    };
+    return promise.then(() => {
+      this.wake = null;
+    });
+  }
+
+  private execute(resume: () => void): void {
     this.turns++;
-    this.cpu.set_main_loop_work(turnInstructions);
+    this.cpu.set_main_loop_work(Math.round(this.clock.turnWork));
     this.clock.beginTurn();
-    const resume = this.resume;
     this.resume = null;
-    this.idleMs = 0;
+    this.idleUntil = 0;
     try {
       resume();
-      this.clock.endTurn(this.idleMs > 0);
-      this.inTurn = false;
+      const worked = this.clock.endTurn();
+      // A guest that executed nothing and did not say how long it has nothing to do waits for
+      // its clock to move: it sleeps for a moment instead of taking turn after turn
+      if (this.idleUntil === 0 && !worked) this.idleUntil = this.clock.now() + IDLE_MS_MIN;
 
       if (this.serialOut.length > 0) {
         this.events.serial(Uint8Array.from(this.serialOut));
@@ -283,23 +381,8 @@ export class Machine {
       }
       this.events.turn();
     } catch (error) {
-      this.inTurn = false;
+      this.clock.endTurn();
       this.fail(error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error));
-      return;
-    }
-    if (this.clock.sinceSync >= SYNC_INTERVAL_MS) this.askForTime?.();
-
-    if (this.store.unsyncedBytes >= SYNC_BYTES) {
-      // Evicted memory and disk writes: the guest waits until the storage has taken them
-      this.clock.interrupted();
-      void this.store.sync().then(() => {
-        this.clock.interrupted();
-        this.cpu.ram_writes_synced();
-        this.continue();
-      });
-    } else {
-      this.cpu.ram_writes_synced();
-      this.continue();
     }
   }
 
@@ -307,41 +390,14 @@ export class Machine {
   fail(detail: string): void {
     if (this.state === "failed" || this.state === "stopped") return;
     this.state = "failed";
-    clearTimeout(this.timer);
     this.heldInput = [];
     this.events.status("failed", detail);
-    this.askForTime?.();
-  }
-
-  private continue(): void {
-    if (!this.resume || this.state !== "running") return;
-    if (this.idleMs > 0) {
-      this.turnsSincePause = 0;
-      this.schedule(Math.min(Math.max(Math.ceil(this.idleMs), IDLE_MS_MIN), IDLE_MS_MAX));
-    } else {
-      this.turnsSincePause = (this.turnsSincePause + 1) % TURNS_BETWEEN_PAUSES;
-      this.schedule(this.turnsSincePause === 0 ? IDLE_MS_MIN : 0);
-    }
+    this.wake?.();
   }
 
   /** The clock of the machine: milliseconds since it started, at the pace of real time. */
   now(): number {
     return this.clock.now();
-  }
-
-  /**
-   * The real time, in milliseconds, from a host whose clock moves (see Clock). Resolves when the
-   * machine wants to be told the time again.
-   */
-  sync(realNow: number): Promise<void> {
-    this.clock.sync(realNow);
-    this.askForTime?.();
-    // A machine that does not run keeps no time, and the timers of its engine are free to wait
-    if (this.state !== "running") return scheduler.wait(SYNC_INTERVAL_MS);
-
-    const { promise, resolve } = Promise.withResolvers<void>();
-    this.askForTime = resolve;
-    return promise;
   }
 
   /** Input of a browser. While the machine is being saved it waits; some of it, the rest is lost. */
@@ -389,48 +445,109 @@ export class Machine {
 
   /**
    * Save the machine: memory, devices and disks as they are at one moment. The guest does not
-   * run meanwhile. `poweredOff` saves the disks only.
+   * run meanwhile. `poweredOff` saves the disks only, and so does the save of a guest that has
+   * switched itself off.
    */
   async checkpoint(poweredOff = false): Promise<void> {
-    while (this.saving) await this.saving;
-    if (this.state !== "running") return;
-    this.saving = this.save(poweredOff).finally(() => {
-      this.saving = null;
-      this.clock.interrupted();
-      if (this.state !== "saving") return;
-      this.state = "running";
-      this.events.status("running", this.spec.name);
-      this.network?.release();
-      for (const message of this.heldInput.splice(0)) this.input(message);
-      if (this.resume) this.schedule(0);
-    });
-    await this.saving;
+    if (await this.saved(poweredOff || this.poweringOff, async () => {})) return;
+    // The guest switched itself off while its memory was copied: its disks are left to save
+    if (this.poweringOff && !poweredOff) await this.saved(true, async () => {});
   }
 
-  private async save(poweredOff: boolean): Promise<void> {
+  /**
+   * Save the machine and publish the checkpoint as the snapshot `name`: new machines of this
+   * kind continue from it. Returns its manifest, or null if the machine does not run.
+   */
+  async publish(bucket: SnapshotBucket, name: string): Promise<SnapshotManifest | null> {
+    let manifest: SnapshotManifest | null = null;
+    await this.saved(false, async () => {
+      const checkpoint = this.store.record<Checkpoint>(CHECKPOINT);
+      if (!checkpoint) return;
+      const { spec, stateBytes, clockMs } = checkpoint;
+      manifest = { spec, stateBytes, clockMs, ...(await exportSnapshot(this.store, bucket, name)) };
+      await bucket.putSnapshotManifest(name, manifest);
+    });
+    return manifest;
+  }
+
+  /** Save the machine, then do `afterwards` while it still stands still. Returns false if nothing was saved. */
+  private async saved(poweredOff: boolean, afterwards: () => Promise<void>): Promise<boolean> {
+    while (this.saving) await this.saving;
+    if (this.state !== "running") return false;
+    let saved = false;
+    this.saving = this.save(poweredOff)
+      .then(async (done) => {
+        saved = done;
+        if (done) await afterwards();
+      })
+      .finally(() => {
+        this.saving = null;
+        this.clock.interrupted();
+        if (this.state !== "saving") return;
+        this.state = "running";
+        this.events.status("running", this.spec.name);
+        this.network?.release();
+        for (const message of this.heldInput.splice(0)) this.input(message);
+      });
+    await this.saving;
+    return saved;
+  }
+
+  /**
+   * Returns false if nothing was saved: the machine failed meanwhile, or the guest switched
+   * itself off and this is not the save of its disks.
+   */
+  private async save(poweredOff: boolean): Promise<boolean> {
+    /** The machine is as a checkpoint has to find it: in `state`, and the guest goes on. */
+    const sound = (state: MachineState) => this.state === state && (poweredOff || !this.poweringOff);
+    let extents = 0;
+    const putRam = (extent: number, bytes: Uint8Array) => {
+      this.store.write(Kind.ram, extent, bytes);
+      extents++;
+    };
+    const putVideo = (chunk: number, bytes: Uint8Array) => this.store.write(Kind.video, chunk, bytes);
+
+    if (!poweredOff) {
+      // Most of what changed since the last checkpoint is written while the machine runs.
+      // Nothing of it counts before the checkpoint is committed, and what the machine changes
+      // again meanwhile is written once more below, when it stands still. That is little, so
+      // the machine stands still for a moment where it would for seconds.
+      let steps = Math.ceil((this.cpu.ram_get_stats().dirty_extents * SAVE_AHEAD_PASSES) / SAVE_STEP_BLOCKS);
+      while (sound("running") && steps-- > 0 && this.cpu.ram_get_stats().dirty_extents > SAVE_STILL_EXTENTS) {
+        this.cpu.ram_save_changed(putRam, SAVE_STEP_BLOCKS);
+        await this.store.sync();
+      }
+      // Video memory likewise, once over: a guest that draws all the time changes it again anyway
+      for (let chunks = 0; sound("running") && chunks < this.spec.videoMemoryMb * 16; chunks += SAVE_STEP_BLOCKS) {
+        const done = this.cpu.video_memory_save_changed(putVideo, SAVE_STEP_BLOCKS);
+        await this.store.sync();
+        if (done) break;
+      }
+    }
+    if (!sound("running")) return false;
+
     this.state = "saving";
+    const stoodStillAt = performance.now();
     this.clock.interrupted();
     this.events.status("saving", this.spec.name);
     this.network?.hold();
-    const startedAt = performance.now();
 
     await Promise.all(this.disks.map((disk) => disk.drained()));
+    // A read of an image that failed while the disks finished has failed the machine
+    if (!sound("saving")) return false;
 
-    let extents = 0;
     let stateBytes = 0;
+    let clockMs = this.clock.now();
     if (!poweredOff) {
-      const putRam = (extent: number, bytes: Uint8Array) => {
-        this.store.write(Kind.ram, extent, bytes);
-        extents++;
-      };
       while (!this.cpu.ram_save_changed(putRam, SAVE_STEP_BLOCKS)) await this.store.sync();
       this.cpu.ram_save_low(putRam);
       await this.store.sync();
 
-      const putVideo = (chunk: number, bytes: Uint8Array) => this.store.write(Kind.video, chunk, bytes);
       while (!this.cpu.video_memory_save_changed(putVideo, SAVE_STEP_BLOCKS)) await this.store.sync();
 
       const state = new Uint8Array(await this.emulator.save_state());
+      // The clock goes on while the state is written: the checkpoint has the time of its devices
+      clockMs = this.clock.now();
       stateBytes = state.length;
       for (let at = 0; at < state.length; at += BLOCK_SIZE) {
         this.store.write(Kind.state, at / BLOCK_SIZE, state.subarray(at, at + BLOCK_SIZE));
@@ -439,14 +556,16 @@ export class Machine {
       await this.store.sync();
     }
 
-    const checkpoint: Checkpoint = { spec: JSON.stringify(this.spec), stateBytes, clockMs: this.clock.now(), poweredOff };
+    if (!sound("saving")) return false;
+    const checkpoint: Checkpoint = { spec: JSON.stringify(this.spec), stateBytes, clockMs, poweredOff };
     this.store.commit(CHECKPOINT, checkpoint);
     await this.store.sync();
     this.cpu.ram_writes_synced();
 
     this.checkpoints++;
-    this.lastCheckpointMs = performance.now() - startedAt;
+    this.lastCheckpointMs = performance.now() - stoodStillAt;
     this.lastCheckpointExtents = extents;
+    return true;
   }
 
   /** Stop the machine for good. A checkpoint that is in progress completes first. */
@@ -454,9 +573,7 @@ export class Machine {
     while (this.saving) await this.saving;
     const resume = this.state === "failed" ? null : this.resume;
     this.state = "stopped";
-    this.askForTime?.();
-    clearTimeout(this.timer);
-    this.timer = undefined;
+    this.wake?.();
     this.resume = null;
     this.network?.destroy();
     if (resume) {
@@ -472,6 +589,7 @@ export class Machine {
     return statsFrom({
       uptimeSeconds: this.clock.now() / 1000,
       instructionsPerSecond: 1000 / this.clock.msPerInstruction,
+      busyShare: this.clock.busyShare,
       instructions: this.clock.instructions,
       turns: this.turns,
       clockTicks: this.clock.ticks,

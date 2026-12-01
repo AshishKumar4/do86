@@ -14,9 +14,19 @@ connects over a WebSocket, gets the screen as tile updates and sends keyboard an
 browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → Engine (facet, loaded code)
 ```
 
-- **`MachineDO`** (`src/worker/machine.ts`) owns a machine. It loads the engine as a facet through
-  the Worker Loader, tells it the time, saves it on an alarm, puts it to sleep when nobody is
-  connected, and reloads it with new JIT modules.
+- **`MachineDO`** (`src/worker/machine.ts`) owns a machine. It loads the engine as a facet
+  through the Worker Loader. A machine runs in slices: one invocation of the object's `alarm`
+  starts the machine if a browser asked, or puts it to sleep when nobody is connected (`awake`).
+  Then it runs the machine for up to 15 s (`run`) and looks after it meanwhile (`tend`: save it,
+  load new JIT modules), and sets the alarm for now. The guest executes one turn of about 8 ms
+  in each call `engine.tick(Date.now())` of `run` (`Machine.turn`). The engine chains no timers:
+  a machine that is not called stands still, and between two calls the engine is free for
+  browsers, the network and other calls.
+  A machine keeps the version of the JIT pack that its engine was loaded with (`Stored.pack`),
+  also when the platform resets the object: other modules are other code, and that is a new
+  isolate. To load new JIT modules the object saves the machine and restarts itself (`restart`,
+  `ctx.abort`); the browser reconnects to the object that follows. It waits for 2 s without
+  input before it does. A machine that slept wakes with the newest modules.
 - **`Engine`** (`src/engine/index.ts`) runs in the facet: the emulator, its clock, its storage
   (the facet's own SQLite), the screen, the network. Browsers attach to it directly: the
   WebSocket is accepted inside the facet.
@@ -27,7 +37,19 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
   the rest paged through the block store. One conversion from guest physical to host addresses.
 - **JIT**: a module covers one page and its bytes depend only on the code. The engine finds
   modules of earlier runs by SHA-256 (`src/engine/jit.ts`); the supervisor keeps them per kind of
-  machine in R2 (`src/worker/jit-pack.ts`) and reloads the engine with them (`generation`).
+  machine in R2 (`src/worker/jit-pack.ts`) and reloads the engine with them (`generation`). A
+  pack has versions that do not change, named by their content, and a pointer to the newest.
+  The bucket keeps a version for a day.
+- **Snapshots** (`src/engine/snapshot.ts`): the checkpoint of a booted machine in R2. A new machine
+  of the same catalog system (`Stored.os`) with no checkpoint of its own copies it and continues
+  from there. Each publication is a revision of its own; the manifest names the current one.
+  `POST /api/machines/<id>/publish` with the admin token publishes; `e2e.ts --publish` does it for
+  every system that boots.
+- **Two build ids** (`dist/engine/manifest.json`): `id` changes with any engine change and is in
+  the Worker Loader key. `emulator` changes only with Stratum or the BIOS files; JIT packs and
+  snapshots are keyed by it, so they survive deploys that leave the emulator alone.
+- **Checkpoints** write most changed memory while the machine runs and stop it only for the rest
+  (`Machine.save`). Blocks count only when their epoch is committed, so the early writes are safe.
 - **Protocol** (`src/shared/protocol.ts`) and **catalog** (`src/shared/catalog.ts`) are shared by
   the Worker, the engine and the browser. The catalog is the only list of systems.
 
@@ -36,16 +58,28 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
 Do not assume platform behaviour. These were measured; measure again before you rely on more.
 
 - **A facet has no clock.** `Date.now()` and `performance.now()` stand still while it computes.
-  A timer advances them by its own delay, an I/O wait by the wait. A facet that chains 0 ms or
-  1 ms timers starves its own interval timers and every timer and continuation of the
-  supervisor. The supervisor's `Date.now()` is true right after an awaited call into the facet.
-  So: the supervisor loops `await engine.tick(Date.now())`, the engine answers when it wants the
-  time again, and the machine pauses 1 ms every few busy turns (`src/engine/clock.ts`,
-  `src/engine/vm.ts`).
+  A timer advances them by its own delay, an I/O wait by the wait: with one `setTimeout(1)` per
+  five turns, `performance.now()` moved exactly 1 ms per timer, whatever the turns took. An
+  engine cannot measure how long it computed. The supervisor's `Date.now()` is true right after
+  an awaited call into the facet, in steps of a millisecond. So the supervisor tells the time
+  with every call, and the clock measures the speed of the guest over windows that last until
+  the told time has moved (`src/engine/clock.ts`). An earlier clock that measured inside the
+  engine took turns of 0.4 ms for a guest in a tight loop, 2400 of them per second.
+- **Calls between an object and its facet starve everything else.** A loop
+  `await engine.tick()` whose calls each compute for milliseconds is answered and called again
+  without the platform looking at anything else: no screen, no stats, no answer to `report()`
+  for as long as the guest executed. One `await scheduler.wait(0)` per call lets the rest
+  through (`MachineDO.run`).
+- **The time of the guest is computed in the cpu.** A guest that reads a timer in a loop (RDTSC,
+  the APIC timer: every delay loop of a kernel) made tens of millions of calls per second from
+  WebAssembly into JavaScript for the time. During a turn the clock is in Stratum
+  (`clock_begin`, `clock_now`, `clock_end`).
 - **Instructions are not time.** A turn of the guest is a number of instructions. Repeated string
   instructions and device accesses in JavaScript count as several (Stratum `count_work`).
-- **Turns must stay short.** Turns that run for seconds starve the alarm; it then ends as
-  `exceededWallTime` and the object resets.
+- **Turns must stay short.** Nothing else happens in an engine during a turn. A turn is sized by
+  the measured speed of the guest; the first turn after the guest changes from fast code to slow
+  code is long. A call for a turn that takes 2 s is noted with the machine
+  (`a turn of the guest took … ms`).
 - **Storage writes need syncs.** About 10 MB of SQLite writes without `storage.sync()` reset the
   object. Every writer syncs after 1 MiB (`SYNC_BYTES`).
 - **A facet holds about 224 MB** of wasm or JS buffers in an empty probe, and dies before 256 MB.
@@ -65,23 +99,51 @@ Do not assume platform behaviour. These were measured; measure again before you 
 - **Engine logs** reach the Worker log only through the `tails` entrypoint (`EngineLog`), and
   only when an invocation of the engine ends. `wrangler tail` drops events under load, so failed
   invocations are also kept with the machine: `GET /api/machines/<id>` lists them as `failures`.
+- **A promise of one Durable Object must not be awaited by another.** All `MachineDO` objects
+  share one isolate, so a queue at module scope looks possible. With eight machines starting at
+  once, the ones that waited on another object's promise never continued: their engines did not
+  load and their requests hung (staging, 2026-12-01).
 - **An alarm that throws** is retried with backoff and then not at all. A machine without alarms is
   not saved and never sleeps.
 - **No `ImageData`** in Workers. An exception in a timer callback is silent: the machine reports
   failures as its status.
+- **The platform moves an engine that computes hard to another process, and resets the object
+  for it.** The message is "Durable Object reset because its code was updated." without a
+  deployment; the invocations of the engine end as `canceled`, and the constructor of
+  `MachineDO` runs again. It happens to a new isolate of the engine, seconds after the guest
+  begins to execute without a pause: 4 to 8 s for a guest in a tight loop (`inc ax; jmp`, an
+  RDTSC loop, a loop that reads the APIC timer), 25 to 42 s into a cold boot of OpenBSD, where
+  its kernel enters delay loops. The same isolate is then left alone: the machine ran on for
+  minutes with the same JIT modules. Other JIT modules are other code and a new isolate, which
+  can be moved again. It is per object: machines that start while others run are moved too, and
+  a few are never moved. Cloudflare describes a detector on branch mispredictions that moves a
+  Worker into a process of its own (https://blog.cloudflare.com/spectre-research-with-tu-graz/);
+  an emulator looks like what it detects. Nothing in this code prevents it, and nothing here
+  tries to. A machine is saved every 5 to 60 s, keeps its JIT modules across the reset
+  (`Stored.pack`), and the browser keeps the screen while it reconnects: 1 to 2 s.
 - **Deploys reset running objects**, and for minutes after one, new objects are reset too
   (invocations end as `canceled`). Wait four minutes after a deploy and use new machine ids.
 - **A disk that the host stores** (`Disk`) has to return an array from `get_state`: the emulator's
   serializer reads its length.
 
-## Known issues (2026-11-30)
+## Known issues (2026-12-01)
 
 - 16 of 22 catalog systems boot within seven minutes (table in README.md).
-- **Resets in the first minute.** About 4 of 22 new machines lose their engine once: `tick` and
-  `fetch` end as `canceled`, the machine boots again. The `tick` that is canceled has used 100 to
-  450 ms of cpu, where 30 ms is the plan. Cause not found; long turns that starve the owning
-  object are the suspect.
-- **AqeousOS** (2 cpus, SATA, 3.5 GB) reached its shell once and showed nothing in other runs.
+- **A machine is reset once when it begins to work hard** (see Platform facts), and it goes back
+  to its last save, at most a few seconds old. Measured on 2026-12-01 with 8 cold boots of
+  OpenBSD for 180 s: 7 resets. Six machines had one at 32 to 42 s, one had one at 72 s after it
+  loaded new JIT modules, one had none. A ninth machine, watched, was reset at 42 s, was back
+  after 1.1 s and reached its login prompt at 142 s. The engine before this day's rewrite of
+  the turn loop was reset up to 6 times per machine in 160 s, and a machine without saves was
+  reset every 30 to 40 s at the same point of its boot.
+- **Several cpus** work in the emulator since two fixes in Stratum (PAUSE ends a time slice; the
+  power-off patch no longer overwrites the MADT). Measured on staging with `cpus: 2`: Linux reads
+  a MADT with two enabled processors, and FreeBSD prints "FreeBSD/SMP: Multiprocessor System
+  Detected: 2 CPUs". The catalog's Linux kernel is built for one cpu, and the NetBSD image
+  attaches its cpu as "(uniprocessor)". Cpus take turns on one thread, so more of them do not
+  make a guest faster.
+- **AqeousOS** (2 cpus, SATA, 3.5 GB) reached its shell once and showed nothing in other runs,
+  before the fixes above. Not run since.
 - **ReactOS**: "Can't load boot driver Intelide.sys". **DSL**: black 1024x768 screen. **ToaruOS**:
   sometimes does not take the key at its boot menu. **Haiku, SliTaz**: too slow.
 - **Tiny Core 15** panics ("Attempted to kill the idle task"); the catalog has version 11.
@@ -96,8 +158,14 @@ bun install
 bun run typecheck
 bun run deploy:staging                      # build + wrangler deploy (staging)
 bun scripts/e2e.ts do86-staging.ashishkumarsingh.com [--os a,b] [--seconds N] [--only boot]
+DO86_ADMIN_TOKEN=... bun scripts/e2e.ts <host> --only boot --publish   # snapshots for what boots
+bun scripts/shots.ts                        # last e2e screens and boot times → the landing page
 bun scripts/images.ts                       # catalog images → R2 bucket do86-assets, images/
 ```
+
+The admin token is the secret `ADMIN_TOKEN` of the worker (`wrangler secret put ADMIN_TOKEN`).
+An image of more than 300 MiB is over wrangler's upload limit; `images.ts` has the deployed
+worker copy it (`PUT /api/images/<file>`), given `DO86_HOST` and `DO86_ADMIN_TOKEN`.
 
 Stratum (when the emulator changes):
 

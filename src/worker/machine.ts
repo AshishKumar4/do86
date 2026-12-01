@@ -5,37 +5,68 @@
 
 import { DurableObject } from "cloudflare:workers";
 import engineCode from "../../dist/engine/engine.txt";
-import { id as engineId } from "../../dist/engine/manifest.json";
+import { emulator, id as engineId } from "../../dist/engine/manifest.json";
 import seabios from "../../dist/engine/seabios.bin";
 import v86Wasm from "../../dist/engine/v86.bin";
 import vgabios from "../../dist/engine/vgabios.bin";
-import type { Engine, Report } from "../engine";
+import type { Engine, Report, SnapshotManifest } from "../engine";
 import type { MachineSpec } from "../shared/catalog";
 import type { Env } from "./env";
-import { EMPTY_PACK, emptyPack, packKey, packModules, readPack, updatePack } from "./jit-pack";
+import { NO_PACK, discardVersion, newestVersion, packKey, packModules, readPack, updatePack } from "./jit-pack";
 
 const ENGINE = "engine";
 const ENGINE_COMPATIBILITY_DATE = "2026-11-01";
 /** The most that the platform gives one invocation. */
 const ENGINE_CPU_MS = 300_000;
 
-const TICK_MS = 20_000;
-/** A machine that runs is saved this often. */
-const CHECKPOINT_TICKS = 3;
+/**
+ * A machine runs in slices. One invocation of this object's alarm looks after the machine, runs
+ * it for this long, and sets the alarm for now; the next invocation goes on. So whatever the
+ * engine computes, an invocation of this object waits for it, and no invocation lasts long.
+ */
+const SLICE_MS = 15_000;
+/** A turn of the guest that takes this long is noted: nothing else happens in the engine meanwhile. */
+const ENGINE_SILENT_MS = 2_000;
+/** After a slice that failed with an engine that still answers, the next begins this much later. */
+const SLICE_RETRY_MS = 1_000;
+/**
+ * It is saved so often that saving takes about a tenth of its time, within these bounds. What
+ * the platform takes away without warning is then never more than this old. It does take it
+ * away: an engine that computes hard is moved to another process once, seconds after it began.
+ */
+const CHECKPOINT_MIN_MS = 5_000;
+const CHECKPOINT_MAX_MS = 60_000;
+const CHECKPOINT_SHARE = 0.1;
 /** A machine that nobody is connected to is saved and stopped after this long. */
-const IDLE_TICKS = 3;
+const UNATTENDED_MS = 60_000;
 /** The engine is loaded again when the JIT has generated this many modules that it could not run. */
 const OPTIMIZE_MIN_UNITS = 24;
 /** Each generation of the engine runs longer before the next: 30 s, 1 min, 2 min, up to 10 min. */
 const optimizeAfterMs = (generation: number) => Math.min(30_000 * 2 ** generation, 600_000);
+/**
+ * Loading the engine again stops the machine for a second or two. It waits for a moment in
+ * which nobody has typed or moved the mouse for this long, looks for one this often, and stops
+ * waiting after RELOAD_WAIT_MAX_MS.
+ */
+const RELOAD_INPUT_IDLE_MS = 2_000;
+const RELOAD_RETRY_MS = 3_000;
+const RELOAD_WAIT_MAX_MS = 90_000;
 
 export const ACTIONS = ["save", "sleep", "reboot", "optimize"] as const;
 export type Action = (typeof ACTIONS)[number];
 
 interface Stored {
   spec: MachineSpec;
+  /** The system of the catalog that the machine was created as: the name of its snapshot. */
+  os: string | null;
   /** How many times the engine was loaded with a new set of modules. */
   generation: number;
+  /**
+   * The version of the JIT pack that the engine is loaded with. The machine keeps it until it
+   * loads new modules itself or sleeps: another version is other code in a new isolate, and the
+   * platform moves every new isolate that computes hard, which resets this object once more.
+   */
+  pack?: string;
 }
 
 export interface MachineInfo {
@@ -56,26 +87,50 @@ const FAILURES_KEPT = 40;
 
 export class MachineDO extends DurableObject<Env> {
   private running = false;
+  /** Somebody has connected to a machine that does not run: the alarm starts it. */
+  private wanted = false;
   private startedAt = 0;
-  private ticks = 0;
-  private idleTicks = 0;
+  private savedAt = 0;
+  /** How long the last save took. */
+  private saveMs = 0;
+  /** Since when nobody is connected, or null if somebody is. */
+  private unattendedSince: number | null = null;
   /** Modules that the JIT generated since the engine was loaded. */
   private newUnits = 0;
-  /** Counts the times that telling the time was started: only the last one goes on. */
+  /** Since when the engine waits to be loaded again with them, or null if it does not. */
+  private reloadWantedSince: number | null = null;
+  /** This object is about to start again (see restart): it takes no more work. */
+  private restarting = false;
+  /** Counts the slices that were begun or ended from outside: only the last one runs the machine. */
   private clockRun = 0;
-  /** The pack of JIT modules that the engine was loaded with last. */
-  private loadedPack = EMPTY_PACK.id;
   private queue: Promise<void> = Promise.resolve();
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    // A machine whose owner starts more than once was evicted or reset in between. The platform
+    // also resets an object to give it the code of a new deployment
+    this.note([`owner started (version ${env.VERSION.id.slice(0, 8)})`]);
+  }
 
   private get stored(): Stored | undefined {
     return this.ctx.storage.kv.get<Stored>("machine");
   }
 
-  /** Create the machine. If it exists, it stays as it is. */
-  create(spec: MachineSpec): MachineSpec {
+  /** The machine, for work that needs its engine. */
+  private get machine(): Stored {
+    const stored = this.stored;
+    if (!stored) throw new Error("There is no such machine");
+    // The caller tries again and finds the object that follows this one
+    if (this.restarting) throw new Error("The machine is restarting");
+    return stored;
+  }
+
+  /** Create the machine. If it exists, it stays as it is. `os`: the system of the catalog that it is. */
+  create(spec: MachineSpec, os: string | null): MachineSpec {
     const existing = this.stored;
     if (existing) return existing.spec;
-    this.ctx.storage.kv.put<Stored>("machine", { spec, generation: 0 });
+    this.ctx.storage.kv.put<Stored>("machine", { spec, os, generation: 0 });
+    this.note([`created (version ${this.env.VERSION.id.slice(0, 8)})`]);
     return spec;
   }
 
@@ -100,23 +155,26 @@ export class MachineDO extends DurableObject<Env> {
 
   /** A browser connects. The machine starts if it does not run. */
   override async fetch(request: Request): Promise<Response> {
+    if (!this.stored) return new Response("There is no such machine", { status: 404 });
+    if (this.restarting) return new Response("The machine is restarting", { status: 503 });
     // In the queue: the engine that the browser attaches to is the one that the queue has now
-    const response = await this.exclusive(async () => {
-      const stored = this.stored;
-      if (!stored) return new Response("There is no such machine", { status: 404 });
-      return (await this.loadedEngine(stored)).fetch(request);
+    return this.exclusive(async () => {
+      const { engine, report } = await this.loadedEngine(this.machine);
+      const response = await engine.fetch(request);
+      if (response.status === 101 && report.state === "stopped") {
+        // The machine does not run: it is new, was saved, or switched itself off. The alarm
+        // starts it and runs it. The browser sees the progress and a failure as status messages
+        this.wanted = true;
+        await this.ctx.storage.setAlarm(Date.now());
+      }
+      return response;
     });
-    // The browser sees the progress and a failure as status messages
-    if (response.status === 101) void this.exclusive(() => this.start()).catch(() => {});
-    return response;
   }
 
   /** A TCP connection to the serial port (`port` null) or to a port of the guest. */
   tcp(port: number | null, input: ReadableStream<Uint8Array>): Promise<ReadableStream<Uint8Array>> {
     return this.exclusive(async () => {
-      const stored = this.stored;
-      if (!stored) throw new Error("There is no such machine");
-      const engine = await this.loadedEngine(stored);
+      const { engine } = await this.loadedEngine(this.machine);
       await this.start();
       return port === null ? engine.serial(input) : engine.dial(port, input);
     });
@@ -124,9 +182,8 @@ export class MachineDO extends DurableObject<Env> {
 
   act(action: Action): Promise<void> {
     return this.exclusive(async () => {
-      const stored = this.stored;
-      if (!stored) throw new Error("There is no such machine");
-      const engine = await this.loadedEngine(stored);
+      const stored = this.machine;
+      const { engine } = await this.loadedEngine(stored);
       switch (action) {
         case "save":
           return engine.checkpoint();
@@ -134,11 +191,26 @@ export class MachineDO extends DurableObject<Env> {
           return this.sleep(stored);
         case "reboot":
           await engine.reset(stored.spec, stored.generation);
-          return this.started(stored);
+          return this.started();
         case "optimize":
           await this.collectJit(stored);
           if (this.newUnits > 0) await this.reload(stored);
       }
+    });
+  }
+
+  /**
+   * Publish the machine as it is now as the snapshot of its kind: new machines of that kind
+   * continue from here. The JIT modules that it generated go to the pack of its kind first.
+   */
+  publish(): Promise<SnapshotManifest> {
+    return this.exclusive(async () => {
+      const stored = this.machine;
+      if (stored.os === null || !this.running) throw new Error("Only a running machine of the catalog has a snapshot");
+      await this.collectJit(stored);
+      const manifest = await this.engine(stored).publish(stored.os);
+      if (!manifest) throw new Error("The machine does not run");
+      return manifest;
     });
   }
 
@@ -152,33 +224,112 @@ export class MachineDO extends DurableObject<Env> {
     });
   }
 
-  override alarm(): Promise<void> {
-    return this.exclusive(async () => {
-      const stored = this.stored;
-      // After the Durable Object was evicted, the machine waits for someone to connect
-      if (!stored || !this.running) return;
+  /** One slice of a running machine (see SLICE_MS). */
+  override async alarm(): Promise<void> {
+    try {
+      const stored = await this.exclusive(() => this.awake());
+      if (!stored) return;
+      const sliceMs = this.reloadWantedSince === null ? SLICE_MS : RELOAD_RETRY_MS;
+      // The next slice begins when the next save is due. A save that is due now is made in this one
+      const now = Date.now();
+      const saveDue = this.savedAt + this.saveEveryMs;
+      const until = Math.min(now + sliceMs, saveDue > now ? saveDue : now + this.saveEveryMs);
+      // The machine runs while this object looks after it: a save copies most of the memory
+      // while the guest executes
+      const tended = this.exclusive(() => this.tend(stored)).catch((error: Error) => {
+        // The slice ends here: the next one goes on
+        this.clockRun++;
+        throw error;
+      });
+      // Both end before this invocation goes on, also when one of them fails
+      const [ran, cared] = await Promise.allSettled([this.run(until), tended]);
+      if (ran.status === "rejected") throw ran.reason;
+      if (cared.status === "rejected") throw cared.reason;
+      if (this.running && !this.restarting) await this.ctx.storage.setAlarm(Date.now());
+    } catch (error) {
+      this.note([`a slice failed: ${error instanceof Error ? error.message : String(error)}`]);
+      await this.exclusive(() => this.recover());
+    }
+  }
 
-      const engine = this.engine(stored);
-      const report = await engine.report();
-      if (report.state === "stopped" || report.state === "failed") {
-        this.stopped();
-        return;
-      }
-      this.tellTime(stored);
+  /**
+   * After a slice that failed. An engine that still answers goes on in a moment. One that does
+   * not is gone, and the browsers have lost it too: the machine continues from its last save
+   * when they come back.
+   */
+  private async recover(): Promise<void> {
+    const stored = this.stored;
+    if (!stored || !this.running || this.restarting) return;
+    const answers = await this.engine(stored)
+      .report()
+      .then(
+        () => true,
+        () => false,
+      );
+    if (answers) await this.ctx.storage.setAlarm(Date.now() + SLICE_RETRY_MS);
+    else this.stopped();
+  }
 
-      this.ticks++;
-      this.idleTicks = report.clients === 0 ? this.idleTicks + 1 : 0;
-      if (this.idleTicks >= IDLE_TICKS) return this.sleep(stored);
+  /**
+   * The machine that this slice runs: started if somebody wants it, and put to sleep when
+   * nobody uses it. Null if it does not run.
+   */
+  private async awake(): Promise<Stored | null> {
+    const stored = this.stored;
+    if (!stored || this.restarting) return null;
 
-      if (Date.now() - this.startedAt >= optimizeAfterMs(stored.generation)) {
-        // The machine runs as well without the modules that are lost here
-        await this.collectJit(stored).catch((error: Error) => console.error(`Collecting JIT modules failed: ${error.message}`));
-        if (this.newUnits >= OPTIMIZE_MIN_UNITS) return this.reload(stored);
-      }
-      if (this.ticks % CHECKPOINT_TICKS === 0) await engine.checkpoint();
+    const engine = this.engine(stored);
+    let report = this.running ? await engine.report() : null;
+    if (report?.state === "stopped" || report?.state === "failed") {
+      this.stopped();
+      report = null;
+    }
+    if (!report) {
+      // After the platform evicted this object, the machine waits for someone to connect
+      if (!this.wanted) return null;
+      await this.start();
+      report = await engine.report();
+    }
+    this.wanted = false;
 
-      await this.ctx.storage.setAlarm(Date.now() + TICK_MS);
-    });
+    const now = Date.now();
+    this.unattendedSince = report.clients > 0 ? null : (this.unattendedSince ?? now);
+    if (this.unattendedSince !== null && now - this.unattendedSince >= UNATTENDED_MS) {
+      await this.sleep(stored);
+      return null;
+    }
+    return stored;
+  }
+
+  /** Look after a running machine: load new JIT modules when they are worth it, and save it. */
+  private async tend(stored: Stored): Promise<void> {
+    if (!this.running) return;
+    const engine = this.engine(stored);
+    const now = Date.now();
+    if (this.reloadWantedSince === null && now - this.startedAt >= optimizeAfterMs(stored.generation)) {
+      // The machine runs as well without the modules that are lost here
+      await this.collectJit(stored).catch((error: Error) => console.error(`Collecting JIT modules failed: ${error.message}`));
+      if (this.newUnits >= OPTIMIZE_MIN_UNITS) this.reloadWantedSince = now;
+    }
+    const reloadWantedSince = this.reloadWantedSince;
+    const quiet = async () =>
+      reloadWantedSince !== null &&
+      ((await engine.report()).inputIdleMs >= RELOAD_INPUT_IDLE_MS || Date.now() - reloadWantedSince >= RELOAD_WAIT_MAX_MS);
+    if (await quiet()) {
+      await this.collectJit(stored).catch(() => {});
+      // Asked again: the user may have begun to type while the modules went to the pack
+      if (await quiet()) return this.reload(stored);
+    }
+    if (Date.now() - this.savedAt >= this.saveEveryMs) {
+      const startedAt = Date.now();
+      await engine.checkpoint();
+      this.savedAt = Date.now();
+      this.saveMs = this.savedAt - startedAt;
+    }
+  }
+
+  private get saveEveryMs(): number {
+    return Math.min(Math.max(this.saveMs / CHECKPOINT_SHARE, CHECKPOINT_MIN_MS), CHECKPOINT_MAX_MS);
   }
 
   /** One at a time: operations that start, stop or replace the engine. */
@@ -193,10 +344,28 @@ export class MachineDO extends DurableObject<Env> {
 
   private engine(stored: Stored): Fetcher<Engine> {
     return this.ctx.facets.get<Engine>(ENGINE, async () => {
-      const pack = await readPack(this.env.BUCKET, await packKey(engineId, stored.spec));
-      this.loadedPack = pack.id;
-      // An isolate for this machine alone: the emulator keeps state in its modules
-      const worker = this.env.LOADER.get(`${engineId}-${pack.id}-${this.ctx.id.toString()}`, () => ({
+      const worker = await this.engineWorker(stored);
+      return { class: worker.getDurableObjectClass<Engine>("Engine", { limits: { cpuMs: ENGINE_CPU_MS } }) };
+    });
+  }
+
+  /** The loaded code of the engine: an isolate for this machine alone, since the emulator keeps state in its modules. */
+  private async engineWorker(stored: Stored): Promise<WorkerStub> {
+    const key = await packKey(emulator, stored.spec);
+    // Read now: `stored` may be older than the last decision
+    const kept = this.stored?.pack;
+    const version = kept ?? (await newestVersion(this.env.BUCKET, key));
+    if (kept === undefined) this.keepPack(version);
+    return this.env.LOADER.get(`${engineId}-${version}-${this.ctx.id.toString()}`, async () => {
+      // Read when the loader asks, not kept: a pack is megabytes, and the objects of all
+      // machines share the memory of one isolate
+      const pack = await readPack(this.env.BUCKET, key, version);
+      if (!pack) {
+        this.keepPack(undefined);
+        this.restart("the bucket does not keep its JIT modules any more");
+        throw new Error("The bucket does not keep the JIT modules of the machine any more");
+      }
+      return {
         compatibilityDate: ENGINE_COMPATIBILITY_DATE,
         compatibilityFlags: ["nodejs_compat"],
         limits: { cpuMs: ENGINE_CPU_MS },
@@ -208,22 +377,21 @@ export class MachineDO extends DurableObject<Env> {
           "vgabios.bin": { data: vgabios },
           ...packModules(pack),
         },
-        env: { IMAGES: this.ctx.exports.Images({ props: {} }) },
+        env: { IMAGES: this.ctx.exports.Images({ props: { emulator } }) },
         tails: [this.ctx.exports.EngineLog({ props: { machine: this.ctx.id.name ?? "" } })],
-      }));
-      return { class: worker.getDurableObjectClass<Engine>("Engine", { limits: { cpuMs: ENGINE_CPU_MS } }) };
+      };
     });
   }
 
   /**
-   * The engine, loaded. A stub may be of an engine that is gone, so a failure is tried again. An
-   * engine that fails twice with the same modules of the JIT is loaded without them.
+   * The engine, loaded, and what it reports. A stub may be of an engine that is gone, so a
+   * failure is tried again. An engine that fails twice with JIT modules has them taken away, and
+   * this object starts again without them. One that fails without them cannot be loaded.
    */
-  private loadedEngine(stored: Stored): Promise<Fetcher<Engine>> {
+  private loadedEngine(stored: Stored): Promise<{ engine: Fetcher<Engine>; report: Report }> {
     const load = async () => {
       const engine = this.engine(stored);
-      await engine.report();
-      return engine;
+      return { engine, report: await engine.report() };
     };
     return load()
       .catch((first: Error) => {
@@ -231,34 +399,56 @@ export class MachineDO extends DurableObject<Env> {
         return load();
       })
       .catch(async (second: Error) => {
-        if (this.loadedPack === EMPTY_PACK.id) throw second;
-        await emptyPack(this.env.BUCKET, await packKey(engineId, stored.spec), this.loadedPack);
-        this.ctx.facets.abort(ENGINE, second);
-        return load();
+        const pack = this.stored?.pack;
+        if (pack !== undefined && pack !== NO_PACK) {
+          await discardVersion(this.env.BUCKET, await packKey(emulator, stored.spec), pack);
+          this.keepPack(NO_PACK);
+          this.restart("the engine did not load with its JIT modules");
+        }
+        throw second;
       });
   }
 
-  private async start(): Promise<void> {
+  /** The version of the JIT pack that the engine is loaded with from now on. Undefined: the newest, when it is loaded next. */
+  private keepPack(pack: string | undefined): void {
     const stored = this.stored;
-    if (!stored || this.running) return;
-    await this.engine(stored).start(stored.spec, stored.generation);
-    await this.started(stored);
+    if (stored) this.ctx.storage.kv.put<Stored>("machine", { ...stored, pack });
+  }
+
+  private async start(): Promise<void> {
+    if (this.running) return;
+    const stored = this.machine;
+    // A machine that has no checkpoint of its own continues from the snapshot of its kind
+    await this.engine(stored).start(stored.spec, stored.generation, stored.os);
+    await this.started();
   }
 
   /**
-   * Tell the engine the time from now on: it has no clock that moves while it computes. This
-   * object waits while the engine computes, and after each call into the engine its clock shows
-   * the time that has really passed. The engine answers a call when it wants the time again; a
-   * timer of this object would be late while the engine is busy. Each alarm starts this again, as
-   * part of its own invocation.
+   * Run the machine until `until`: the guest executes one turn in each call into the engine,
+   * and this object waits for it. The engine has no clock that moves while it computes; after
+   * each call the clock of this object shows the time that has really passed, and the next call
+   * tells the engine. A machine that is not called stands still.
    */
-  private tellTime(stored: Stored): void {
+  private async run(until: number): Promise<void> {
+    const stored = this.stored;
+    if (!stored) return;
     const run = ++this.clockRun;
     const engine = this.engine(stored);
-    const loop = async () => {
-      while (this.clockRun === run) await engine.tick(Date.now());
-    };
-    void loop().catch(() => {});
+    try {
+      while (this.clockRun === run && Date.now() < until) {
+        const asked = Date.now();
+        await engine.tick(asked);
+        const silentMs = Date.now() - asked;
+        if (silentMs >= ENGINE_SILENT_MS) this.note([`a turn of the guest took ${silentMs} ms`]);
+        // The engine answers and is called again without the platform looking at anything else:
+        // without this timer, no browser and no other call reaches the engine or this object
+        // while the guest executes (measured on staging, 2026-12-01)
+        await scheduler.wait(0);
+      }
+    } catch (error) {
+      // Whoever stopped or replaced the engine meanwhile has taken care of the rest
+      if (this.clockRun === run) throw error;
+    }
   }
 
   private stopped(): void {
@@ -266,25 +456,39 @@ export class MachineDO extends DurableObject<Env> {
     this.clockRun++;
   }
 
-  private async started(stored: Stored): Promise<void> {
-    this.tellTime(stored);
+  private async started(): Promise<void> {
     this.running = true;
     this.startedAt = Date.now();
-    this.ticks = 0;
-    this.idleTicks = 0;
+    this.savedAt = this.startedAt;
+    this.saveMs = 0;
+    this.unattendedSince = null;
     this.newUnits = 0;
-    await this.ctx.storage.setAlarm(Date.now() + TICK_MS);
+    this.reloadWantedSince = null;
+    // The alarm runs the machine from here
+    await this.ctx.storage.setAlarm(Date.now());
   }
 
-  /** Save the machine and unload the engine. The next connection continues it. */
+  /** Save the machine and unload the engine. The next connection continues it, with the newest JIT modules. */
   private async sleep(stored: Stored): Promise<void> {
     await this.unload(stored, "stopped", "The machine is saved. Connect to continue.");
+    this.keepPack(undefined);
   }
 
-  /** Save the machine and unload the engine, so that the next connection loads it with the current pack. */
+  /** Save the machine and start this object again, so that the next connection loads the engine with the current pack. */
   private async reload(stored: Stored): Promise<void> {
     await this.unload(stored, "optimizing", "Loading compiled code. The machine continues in a moment.");
-    this.ctx.storage.kv.put<Stored>("machine", { ...stored, generation: stored.generation + 1 });
+    this.ctx.storage.kv.put<Stored>("machine", { ...stored, generation: stored.generation + 1, pack: undefined });
+    this.restart("new JIT modules");
+  }
+
+  /**
+   * Start this object again, once the invocation that asks for it has answered. The next
+   * connection finds a new object, which reads the pack anew.
+   */
+  private restart(why: string): void {
+    this.note([`restarting: ${why}`]);
+    this.restarting = true;
+    setTimeout(() => this.ctx.abort(`do86 restarts the machine's object: ${why}`), 0);
   }
 
   private async unload(stored: Stored, state: "stopped" | "optimizing", detail: string): Promise<void> {
@@ -299,7 +503,7 @@ export class MachineDO extends DurableObject<Env> {
     if (!this.running) return;
     const { units, used } = await this.engine(stored).takeJit();
     if (units.length + used.length === 0) return;
-    await updatePack(this.env.BUCKET, await packKey(engineId, stored.spec), units, used);
+    await updatePack(this.env.BUCKET, await packKey(emulator, stored.spec), units, used);
     this.newUnits += units.length;
   }
 }

@@ -1,8 +1,12 @@
 // The entry of the worker: the pages, the API of machines, and TCP connections to them.
 
+import { z } from "zod";
+import { emulator } from "../../dist/engine/manifest.json";
+import { CATALOG } from "../shared/catalog";
 import type { Env } from "./env";
+import { readSnapshotManifest } from "./images";
 import { ACTIONS, type Action } from "./machine";
-import { specFromRequest } from "./spec";
+import { catalogSpec, specFromRequest } from "./spec";
 import { connectTcp } from "./tcp";
 
 export { EngineLog } from "./engine-log";
@@ -22,7 +26,7 @@ async function api(request: Request, env: Env, id: string, action: string | unde
       case "POST": {
         const requested = await specFromRequest(request);
         if ("error" in requested) return Response.json(requested, { status: 400 });
-        return Response.json({ spec: await machine.create(requested.spec) });
+        return Response.json({ spec: await machine.create(requested.spec, requested.os) });
       }
       case "GET": {
         const info = await machine.info();
@@ -34,6 +38,8 @@ async function api(request: Request, env: Env, id: string, action: string | unde
     }
   } else if (action === "socket" && request.method === "GET") {
     return machine.fetch(request);
+  } else if (action === "publish" && request.method === "POST") {
+    return isAdmin(request, env) ? Response.json(await machine.publish()) : notAdmin();
   } else if (isAction(action) && request.method === "POST") {
     await machine.act(action);
     return new Response(null, { status: 204 });
@@ -41,11 +47,52 @@ async function api(request: Request, env: Env, id: string, action: string | unde
   return Response.json({ error: "No such operation" }, { status: 404 });
 }
 
+const notAdmin = () => Response.json({ error: "This needs the admin token" }, { status: 403 });
+const isAdmin = (request: Request, env: Env) =>
+  env.ADMIN_TOKEN !== undefined && request.headers.get("Authorization") === `Bearer ${env.ADMIN_TOKEN}`;
+
+const IMAGE_FILE = /^[\w][\w.-]{0,120}$/;
+const copyRequest = z.object({ url: z.url({ protocol: /^https?$/ }) });
+
+/**
+ * Copy an image from a URL into the bucket, where the catalog reads it as `images/<file>`.
+ * For images that are too large to upload with wrangler (scripts/images.ts).
+ */
+async function copyImage(request: Request, env: Env, file: string): Promise<Response> {
+  if (!isAdmin(request, env)) return notAdmin();
+  const parsed = copyRequest.safeParse(await request.json().catch(() => null));
+  if (!IMAGE_FILE.test(file) || !parsed.success) return Response.json({ error: "Expected a file name and { url }" }, { status: 400 });
+  const source = await fetch(parsed.data.url, { cache: "no-store" });
+  // 200: the whole image, not a part of it
+  if (source.status !== 200 || !source.body) {
+    await source.body?.cancel();
+    return Response.json({ error: `${parsed.data.url}: status ${source.status}` }, { status: 502 });
+  }
+  // An image never changes under its name: snapshots hold only what a guest wrote over it
+  const object = await env.BUCKET.put(`images/${file}`, source.body, { onlyIf: new Headers({ "If-None-Match": "*" }) });
+  if (!object) return Response.json({ error: `There is an image ${file} already. Give a changed image a new name.` }, { status: 409 });
+  return Response.json({ key: object.key, size: object.size });
+}
+
+/** The systems of the catalog that a new machine continues from a snapshot of: one of this emulator and of the machine as the catalog has it now. */
+async function snapshots(env: Env): Promise<Response> {
+  const names = Object.keys(CATALOG);
+  const manifests = await Promise.all(names.map((name) => readSnapshotManifest(env.BUCKET, emulator, name)));
+  return Response.json(
+    names.filter((name, i) => manifests[i]?.spec === JSON.stringify(catalogSpec(name))),
+    { headers: { "Cache-Control": "public, max-age=60" } },
+  );
+}
+
 export default {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url);
     const [, area, ...path] = url.pathname.split("/");
 
+    if (area === "api" && path.join("/") === "snapshots") return snapshots(env);
+    if (area === "api" && path[0] === "images" && path.length === 2 && path[1] !== undefined && request.method === "PUT") {
+      return copyImage(request, env, path[1]);
+    }
     if (area === "api") {
       const [collection, id, action, ...rest] = path;
       if (collection !== "machines" || id === undefined || rest.length > 0) {
