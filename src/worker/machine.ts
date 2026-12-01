@@ -12,7 +12,7 @@ import vgabios from "../../dist/engine/vgabios.bin";
 import type { Engine, Report, SnapshotManifest } from "../engine";
 import type { MachineSpec } from "../shared/catalog";
 import type { Env } from "./env";
-import { NO_PACK, discardVersion, newestVersion, packKey, packModules, readPack, updatePack } from "./jit-pack";
+import { NO_PACK, newestVersion, packKey, packModules, readPack, updatePack } from "./jit-pack";
 
 const ENGINE = "engine";
 const ENGINE_COMPATIBILITY_DATE = "2026-11-01";
@@ -114,12 +114,6 @@ export class MachineDO extends DurableObject<Env> {
     // A machine whose owner starts more than once was evicted or reset in between. The platform
     // also resets an object to give it the code of a new deployment
     this.note([`owner started (version ${env.VERSION.id.slice(0, 8)})`]);
-    // The engine is loaded anew in any case. If the machine has generated enough modules since
-    // the last time, it is loaded with them: that saves the restart that `tend` would make
-    const stored = this.stored;
-    if (stored?.pack !== undefined && (stored.newUnits ?? 0) >= OPTIMIZE_MIN_UNITS) {
-      ctx.storage.kv.put<Stored>("machine", { ...stored, generation: stored.generation + 1, pack: undefined, newUnits: 0 });
-    }
   }
 
   private get stored(): Stored | undefined {
@@ -364,9 +358,15 @@ export class MachineDO extends DurableObject<Env> {
   private async engineWorker(stored: Stored): Promise<WorkerStub> {
     const key = await packKey(emulator, stored.spec);
     // Read now: `stored` may be older than the last decision
-    const kept = this.stored?.pack;
-    const version = kept ?? (await newestVersion(this.env.BUCKET, key));
-    if (kept === undefined) this.keepPack(version);
+    const now = this.machine;
+    // The engine is loaded anew here in any case. If the machine has generated enough modules
+    // since the last time, it gets the newest ones: that saves the restart that `tend` would make
+    const enough = (now.newUnits ?? 0) >= OPTIMIZE_MIN_UNITS;
+    const version = now.pack === undefined || enough ? await newestVersion(this.env.BUCKET, key) : now.pack;
+    if (version !== now.pack) {
+      const generation = now.pack === undefined ? now.generation : now.generation + 1;
+      this.ctx.storage.kv.put<Stored>("machine", { ...now, pack: version, newUnits: 0, generation });
+    }
     return this.env.LOADER.get(`${engineId}-${version}-${this.ctx.id.toString()}`, async () => {
       // Read when the loader asks, not kept: a pack is megabytes, and the objects of all
       // machines share the memory of one isolate
@@ -396,8 +396,8 @@ export class MachineDO extends DurableObject<Env> {
 
   /**
    * The engine, loaded, and what it reports. A stub may be of an engine that is gone, so a
-   * failure is tried again. An engine that fails twice with JIT modules has them taken away, and
-   * this object starts again without them. One that fails without them cannot be loaded.
+   * failure is tried again. An engine that fails twice with JIT modules is loaded without them:
+   * this object starts again. One that fails without them cannot be loaded.
    */
   private loadedEngine(stored: Stored): Promise<{ engine: Fetcher<Engine>; report: Report }> {
     const load = async () => {
@@ -412,7 +412,7 @@ export class MachineDO extends DurableObject<Env> {
       .catch(async (second: Error) => {
         const pack = this.stored?.pack;
         if (pack !== undefined && pack !== NO_PACK) {
-          await discardVersion(this.env.BUCKET, await packKey(emulator, stored.spec), pack);
+          // For this machine only: what failed may have been the bucket or the platform
           this.keepPack(NO_PACK);
           this.restart("the engine did not load with its JIT modules");
         }
@@ -428,9 +428,12 @@ export class MachineDO extends DurableObject<Env> {
 
   private async start(): Promise<void> {
     if (this.running) return;
+    const engine = this.engine(this.machine);
+    // Loading the engine decides with which JIT modules, and that can be a new generation
+    await engine.report();
     const stored = this.machine;
     // A machine that has no checkpoint of its own continues from the snapshot of its kind
-    await this.engine(stored).start(stored.spec, stored.generation, stored.os);
+    await engine.start(stored.spec, stored.generation, stored.os);
     await this.started();
   }
 
@@ -501,7 +504,8 @@ export class MachineDO extends DurableObject<Env> {
     this.restarting = true;
     // An answer leaves this object only when what was written is stored: aborting before that
     // took the answer with it (a caller of `optimize` got an error page)
-    void this.ctx.storage.sync().then(() => setTimeout(() => this.ctx.abort(`do86 restarts the machine's object: ${why}`), 0));
+    const abort = () => setTimeout(() => this.ctx.abort(`do86 restarts the machine's object: ${why}`), 0);
+    void this.ctx.storage.sync().then(abort, abort);
   }
 
   private async unload(stored: Stored, state: "stopped" | "optimizing", detail: string): Promise<void> {

@@ -41,7 +41,7 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
   modules of earlier runs by SHA-256 (`src/engine/jit.ts`); the supervisor keeps them per kind of
   machine in R2 (`src/worker/jit-pack.ts`) and reloads the engine with them (`generation`). A
   pack has versions that do not change, named by their content, and a pointer to the newest.
-  The bucket keeps a version for a day.
+  The bucket keeps a version for a day after another became the newest.
 - **Snapshots** (`src/engine/snapshot.ts`): the checkpoint of a booted machine in R2. A new machine
   of the same catalog system (`Stored.os`) with no checkpoint of its own copies it and continues
   from there. Each publication is a revision of its own; the manifest names the current one.
@@ -130,8 +130,11 @@ Do not assume platform behaviour. These were measured; measure again before you 
   tries to. A machine is saved every 5 s in the first minute of an engine and every 15 to 60 s
   later, keeps its JIT modules across the reset (`Stored.pack`), and the browser keeps the
   screen while it reconnects: 1 to 2 s.
-- **Deploys reset running objects**, and for minutes after one, new objects are reset too
-  (invocations end as `canceled`). Wait four minutes after a deploy and use new machine ids.
+- **Deploys reset running objects**, and for five minutes after one, new objects are reset too
+  (invocations end as `canceled`): ten machines that were created four minutes after a deploy
+  were all reset in the same second, 285 s after it. That is the documented delay of a code
+  update (`durable_objects.code_update_strategy`, 300 s by default). Wait five and a half
+  minutes after a deploy and use new machine ids.
 - **A disk that the host stores** (`Disk`) has to return an array from `get_state`: the emulator's
   serializer reads its length.
 
