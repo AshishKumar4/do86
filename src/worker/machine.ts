@@ -416,7 +416,7 @@ export class MachineDO extends DurableObject<Env> {
     return this.env.LOADER.get(`${engineId}-${version}-${phase}-${this.ctx.id.toString()}`, async () => {
       // Read when the loader asks, not kept: a pack is megabytes, and the objects of all
       // machines share the memory of one isolate
-      const pack = await readPack(this.env.BUCKET, key, version);
+      const pack = await readPack(this.env.BUCKET, key, version, (work) => this.ctx.waitUntil(work));
       if (!pack) {
         this.keepPack(undefined);
         this.restart("the bucket does not keep its JIT modules any more");
@@ -592,7 +592,8 @@ export class MachineDO extends DurableObject<Env> {
     // What the guest missed in its first minutes is the code of its boot
     const uptime = (await engine.report()).stats?.uptimeSeconds ?? 0;
     const booted = uptime >= BOOT_SECONDS;
-    const newest = await updatePack(this.env.BUCKET, await packKey(stored.spec), report, booted ? "run" : "boot");
+    const later = (work: Promise<unknown>) => this.ctx.waitUntil(work);
+    const newest = await updatePack(this.env.BUCKET, await packKey(stored.spec), report, booted ? "run" : "boot", later);
     const now = this.stored;
     if (now) {
       const newUnits = (now.newUnits ?? 0) + report.units.length;

@@ -6,6 +6,7 @@ import { z } from "zod";
 import type { ImageBucket } from "../engine/media";
 import type { SnapshotBucket, SnapshotManifest } from "../engine/snapshot";
 import type { Env } from "./env";
+import { readUnchanging } from "./unchanging";
 
 const PREFIX = "images/";
 const SNAPSHOT_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -47,9 +48,10 @@ export class Images extends WorkerEntrypoint<Env, { emulator: string }> implemen
   }
 
   async snapshotPart(name: string, revision: string, index: number): Promise<ArrayBuffer> {
-    const object = await this.env.BUCKET.get(snapshotPartKey(this.ctx.props.emulator, name, revision, index));
-    if (!object) throw new Error(`The snapshot ${name} has no part ${index}`);
-    return object.arrayBuffer();
+    const key = snapshotPartKey(this.ctx.props.emulator, name, revision, index);
+    const part = await readUnchanging(this.env.BUCKET, key, (work) => this.ctx.waitUntil(work));
+    if (!part) throw new Error(`The snapshot ${name} has no part ${index}`);
+    return part;
   }
 
   async putSnapshotPart(name: string, revision: string, index: number, data: Uint8Array): Promise<void> {
@@ -67,8 +69,11 @@ export class Images extends WorkerEntrypoint<Env, { emulator: string }> implemen
   }
 
   async read(key: string, offset: number, length: number): Promise<ArrayBuffer> {
-    const object = key.startsWith(PREFIX) ? await this.env.BUCKET.get(key, { range: { offset, length } }) : null;
-    if (!object) throw new Error(`There is no image ${key}`);
-    return object.arrayBuffer();
+    // An image is never written again (see copyImage in index.ts)
+    const piece = key.startsWith(PREFIX)
+      ? await readUnchanging(this.env.BUCKET, key, (work) => this.ctx.waitUntil(work), { offset, length })
+      : null;
+    if (!piece) throw new Error(`There is no image ${key}`);
+    return piece;
   }
 }

@@ -10,6 +10,7 @@
 
 import { z } from "zod";
 import type { JitReport } from "../engine";
+import { readUnchanging } from "./unchanging";
 import type { MachineSpec } from "../shared/catalog";
 
 /** A pack keeps this much: the modules that are worth most for their size. */
@@ -56,6 +57,9 @@ type IndexEntry = z.infer<typeof indexEntry>;
 export interface Pack {
   units: Array<IndexEntry & { code: Uint8Array }>;
 }
+
+/** Keeps the worker alive until some work of the cache is done (see readUnchanging). */
+type Later = (work: Promise<unknown>) => void;
 
 /** The version of a pack without modules. */
 export const NO_PACK = "none";
@@ -107,8 +111,7 @@ async function readNewest(bucket: R2Bucket, key: string): Promise<(Newest & { et
 }
 
 // The object: the length of the index as 4 bytes, the index as JSON, the code of all units
-async function decode(object: R2ObjectBody): Promise<Pack> {
-  const data = new Uint8Array(await object.arrayBuffer());
+function decode(data: Uint8Array): Pack {
   const indexLength = new DataView(data.buffer).getUint32(0, true);
   const index = z.array(indexEntry).parse(JSON.parse(new TextDecoder().decode(data.subarray(4, 4 + indexLength))));
 
@@ -142,10 +145,10 @@ export async function newestVersion(bucket: R2Bucket, key: string): Promise<Pack
 }
 
 /** The pack of a version. Null if the version is not in the bucket any more. */
-export async function readPack(bucket: R2Bucket, key: string, version: string): Promise<Pack | null> {
+export async function readPack(bucket: R2Bucket, key: string, version: string, later: Later): Promise<Pack | null> {
   if (version === NO_PACK) return { units: [] };
-  const object = await bucket.get(versionKey(key, version));
-  return object ? decode(object) : null;
+  const data = await readUnchanging(bucket, versionKey(key, version), later);
+  return data ? decode(new Uint8Array(data)) : null;
 }
 
 /**
@@ -187,7 +190,7 @@ function chosen<Unit extends IndexEntry>(units: Unit[], bootBytes: number, bytes
  * limit. That is a new version, the newest; a version itself never changes. Returns it. Other
  * machines update the same pack: an update that loses against one is made again.
  */
-export async function updatePack(bucket: R2Bucket, key: string, report: JitReport, phase: Phase): Promise<PackVersion> {
+export async function updatePack(bucket: R2Bucket, key: string, report: JitReport, phase: Phase, later: Later): Promise<PackVersion> {
   const hashed = await Promise.all(report.units.map(async (unit) => ({ unit, hash: await sha256(unit.code) })));
   const used = new Set(report.used);
   // By the hash that the engine computed. It decides what a module is worth, never what it is
@@ -195,7 +198,7 @@ export async function updatePack(bucket: R2Bucket, key: string, report: JitRepor
 
   for (let attempt = 0; attempt < UPDATE_ATTEMPTS; attempt++) {
     const head = await readNewest(bucket, key);
-    const pack = (await readPack(bucket, key, head?.version ?? NO_PACK)) ?? { units: [] };
+    const pack = (await readPack(bucket, key, head?.version ?? NO_PACK, later)) ?? { units: [] };
     const byHash = new Map(pack.units.map((unit) => [unit.hash, unit]));
 
     for (const { unit, hash } of hashed) {

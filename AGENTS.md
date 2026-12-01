@@ -129,6 +129,11 @@ Do not assume platform behaviour. These were measured; measure again before you 
   speed, so the platform adds little. What a machine can do depends on how much of its time it
   spends in compiled code. A cold FreeBSD boot with work-ranked packs: 93 %, 90 %, 41 %, 92 %
   and 4 % interpreted in its five engine generations, login after six minutes.
+- **R2 holds what machines share**: images, snapshots and JIT packs. What one machine needs is in
+  its own SQLite database; a block of an image is read from the bucket once per machine and
+  kept. Objects that are written once (an image, a part of a snapshot, a version of a pack) are
+  read through the cache of the data centre (`src/worker/unchanging.ts`), so the bucket is asked
+  once per data centre, not once per machine.
 - **A read from R2 fails now and then** ("We encountered an internal error. Please try again.
   (10001)"). One such answer ended a machine in the middle of its boot. Reads of images and
   snapshots are tried four times (`retried` in `src/engine/media.ts`).
