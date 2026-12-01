@@ -25,6 +25,8 @@ const ORIGINS: Record<string, string | (() => Uint8Array)> = {
   "images/dsl-4.11.rc2.iso": `${COPY_SH}dsl-4.11.rc2.iso`,
   "images/TinyCore-11.0.iso": `${COPY_SH}TinyCore-11.0.iso`,
   "images/slax-32bit-debian-12.2.0.iso": "https://ftp.sh.cvut.cz/slax/Slax-12.x/slax-32bit-debian-12.2.0.iso",
+  "images/antiX-26.1_386-full.iso": "https://mirror.math.princeton.edu/pub/mxlinux-iso/ANTIX/Final/antiX-26.1/antiX-26.1_386-full.iso",
+  "images/lubuntu-18.04.5-desktop-i386.iso": "https://cdimage.ubuntu.com/lubuntu/releases/18.04/release/lubuntu-18.04.5-desktop-i386.iso",
   "images/slitaz-rolling-2024.iso": `${COPY_SH}slitaz-rolling-2024.iso`,
   "images/linux4.iso": `${COPY_SH}linux4.iso`,
   "images/HelenOS-0.14.1-ia32.iso": `${COPY_SH}HelenOS-0.14.1-ia32.iso`,

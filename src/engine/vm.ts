@@ -18,9 +18,10 @@ import v86Wasm from "./v86.wasm";
 
 /**
  * Guest RAM that stays in the memory of the isolate. The rest of it is paged from the store.
- * With 96 MiB and with 128 MiB, large guests ended as `exceededMemory` (measured on staging).
+ * Measured on staging on 2026-12-01 with Slax (512 MB, 16 MB of video memory): 96 MiB ran for
+ * 13 minutes, 128 MiB ended as `exceededMemory`, and wasm memory did not grow to hold 160 MiB.
  */
-const RAM_POOL_BYTES = 64 * 1024 * 1024;
+const RAM_POOL_BYTES = 96 * 1024 * 1024;
 
 /** A call for a turn of a machine that does not run is answered after this long. */
 export const STANDING_MS = 30;

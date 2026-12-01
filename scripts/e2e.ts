@@ -78,6 +78,8 @@ const BOOTED: Record<
   tinycore: { graphicalWidth: 800, keys: [{ when: /boot:\s*$/, scancode: ENTER }] },
   // Shows its boot on a 1024x768 console, which is mostly black, then the desktop
   slax: { graphicalWidth: 1024 },
+  antix: { graphicalWidth: 1024 },
+  lubuntu: { graphicalWidth: 1024 },
   slitaz: { graphicalWidth: 800 },
   linux4: { serial: /~% $/, shell: true },
   openbsd: { screen: /login:/ },

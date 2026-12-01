@@ -12,7 +12,7 @@ The emulator is [Stratum](https://github.com/AshishKumar4/stratum), my fork of
 ## What a machine has
 
 - A 32-bit x86 processor with up to 8 cores, executed one at a time.
-- Up to 3.5 GB of memory. 64 MB of it are in the Durable Object at a time. The rest is paged from
+- Up to 3.5 GB of memory. 96 MB of it are in the Durable Object at a time. The rest is paged from
   and to its SQLite database in pieces of 64 KiB.
 - A floppy, a CD-ROM, an IDE disk and a SATA disk. An image is read from where it is as the guest
   reads it: an R2 bucket, any HTTPS server with range requests, or the split images of the v86
@@ -70,29 +70,31 @@ changed are sent.
 ## Systems
 
 The catalog is in [`src/shared/catalog.ts`](src/shared/catalog.ts). You can also boot your own
-image from a URL. This is what `scripts/e2e.ts` saw on my staging deployment on 2026-11-30, with
-seven minutes per system:
+image from a URL. This is what `scripts/e2e.ts` saw on my staging deployment on 2026-12-01, with
+seven minutes per system, eight at a time, booting from the images without snapshots. A
+graphical system counts as booted when its screen shows detail, not at the first pixel.
 
 | System | Result |
 |---|---|
-| FreeDOS, MikeOS, ELKS | Prompt in 2 s |
-| Tilck | Console in 12 s |
-| KolibriOS | Desktop in 18 s |
-| Linux 6.8, Linux 4 | Shell in 18 s and 28 s |
-| HelenOS | Desktop in 36 s |
-| Redox | Login in 82 s |
-| MINIX 3 | Login in 89 s |
-| SerenityOS | Desktop in 130 s |
-| NetBSD | Login in 237 s |
-| 9front | Desktop in 240 s |
-| Tiny Core Linux 11 | Desktop in 256 s |
-| OpenBSD | Login in 377 s |
-| FreeBSD | Login in 411 s |
-| ToaruOS | Desktop in 60 s and 280 s in two runs, stuck at its boot menu in a third |
-| AqeousOS | Its shell in one run, nothing in the next |
-| Haiku, SliTaz | Still booting after seven minutes |
-| Damn Small Linux | Black screen |
-| ReactOS | Stops with "Can't load boot driver Intelide.sys" |
+| FreeDOS, MikeOS, ELKS | Prompt in 1 to 3 s |
+| AqeousOS | Shell in 14 s |
+| Tilck | Console in 16 s |
+| Linux 6.8, Linux 4 | Shell in 21 s and 19 s |
+| KolibriOS | Desktop in 23 s |
+| MINIX 3 | Login in 73 s |
+| Redox | Login in 100 s |
+| 9front | Desktop in 125 s |
+| NetBSD | Login in 174 s |
+| Tiny Core Linux 11 | Desktop in 210 s |
+| HelenOS | Desktop in 215 s |
+| OpenBSD | Login in 262 s, in 142 s when it boots alone |
+| SerenityOS | Desktop in 300 s |
+| Damn Small Linux | X in 357 s |
+| Haiku | Desktop in 391 s |
+| FreeBSD | Starting its services after seven minutes |
+| ToaruOS | Stuck at its boot menu in this run |
+| SliTaz, Slax | Still booting after seven minutes |
+| ReactOS | Desktop in under five minutes, on a newer image than in that run |
 
 On Linux the test also checks the serial shell, DHCP, HTTP, a TCP connection to another port, a
 save and restore with the memory intact, and a reload of the engine with compiled code: a shell

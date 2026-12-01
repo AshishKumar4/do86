@@ -33,8 +33,12 @@ const SLICE_RETRY_MS = 1_000;
  * It is saved so often that saving takes about a tenth of its time, within these bounds. What
  * the platform takes away without warning is then never more than this old. It does take it
  * away: an engine that computes hard is moved to another process once, seconds after it began.
+ * So a machine is saved more often while its engine is young. Every save writes a row per
+ * 64 KiB of memory that changed, and rows cost money.
  */
-const CHECKPOINT_MIN_MS = 5_000;
+const CHECKPOINT_MIN_MS = 15_000;
+const CHECKPOINT_MIN_YOUNG_MS = 5_000;
+const ENGINE_YOUNG_MS = 60_000;
 const CHECKPOINT_MAX_MS = 60_000;
 const CHECKPOINT_SHARE = 0.1;
 /** A machine that nobody is connected to is saved and stopped after this long. */
@@ -67,6 +71,8 @@ interface Stored {
    * platform moves every new isolate that computes hard, which resets this object once more.
    */
   pack?: string;
+  /** How many modules the JIT has generated for the machine since its engine was loaded with that version. */
+  newUnits?: number;
 }
 
 export interface MachineInfo {
@@ -95,9 +101,7 @@ export class MachineDO extends DurableObject<Env> {
   private saveMs = 0;
   /** Since when nobody is connected, or null if somebody is. */
   private unattendedSince: number | null = null;
-  /** Modules that the JIT generated since the engine was loaded. */
-  private newUnits = 0;
-  /** Since when the engine waits to be loaded again with them, or null if it does not. */
+  /** Since when the engine waits to be loaded again with new JIT modules, or null if it does not. */
   private reloadWantedSince: number | null = null;
   /** This object is about to start again (see restart): it takes no more work. */
   private restarting = false;
@@ -110,6 +114,12 @@ export class MachineDO extends DurableObject<Env> {
     // A machine whose owner starts more than once was evicted or reset in between. The platform
     // also resets an object to give it the code of a new deployment
     this.note([`owner started (version ${env.VERSION.id.slice(0, 8)})`]);
+    // The engine is loaded anew in any case. If the machine has generated enough modules since
+    // the last time, it is loaded with them: that saves the restart that `tend` would make
+    const stored = this.stored;
+    if (stored?.pack !== undefined && (stored.newUnits ?? 0) >= OPTIMIZE_MIN_UNITS) {
+      ctx.storage.kv.put<Stored>("machine", { ...stored, generation: stored.generation + 1, pack: undefined, newUnits: 0 });
+    }
   }
 
   private get stored(): Stored | undefined {
@@ -194,7 +204,7 @@ export class MachineDO extends DurableObject<Env> {
           return this.started();
         case "optimize":
           await this.collectJit(stored);
-          if (this.newUnits > 0) await this.reload(stored);
+          if ((this.stored?.newUnits ?? 0) > 0) await this.reload(stored);
       }
     });
   }
@@ -309,7 +319,7 @@ export class MachineDO extends DurableObject<Env> {
     if (this.reloadWantedSince === null && now - this.startedAt >= optimizeAfterMs(stored.generation)) {
       // The machine runs as well without the modules that are lost here
       await this.collectJit(stored).catch((error: Error) => console.error(`Collecting JIT modules failed: ${error.message}`));
-      if (this.newUnits >= OPTIMIZE_MIN_UNITS) this.reloadWantedSince = now;
+      if ((this.stored?.newUnits ?? 0) >= OPTIMIZE_MIN_UNITS) this.reloadWantedSince = now;
     }
     const reloadWantedSince = this.reloadWantedSince;
     const quiet = async () =>
@@ -329,7 +339,8 @@ export class MachineDO extends DurableObject<Env> {
   }
 
   private get saveEveryMs(): number {
-    return Math.min(Math.max(this.saveMs / CHECKPOINT_SHARE, CHECKPOINT_MIN_MS), CHECKPOINT_MAX_MS);
+    const least = Date.now() - this.startedAt < ENGINE_YOUNG_MS ? CHECKPOINT_MIN_YOUNG_MS : CHECKPOINT_MIN_MS;
+    return Math.min(Math.max(this.saveMs / CHECKPOINT_SHARE, least), CHECKPOINT_MAX_MS);
   }
 
   /** One at a time: operations that start, stop or replace the engine. */
@@ -412,7 +423,7 @@ export class MachineDO extends DurableObject<Env> {
   /** The version of the JIT pack that the engine is loaded with from now on. Undefined: the newest, when it is loaded next. */
   private keepPack(pack: string | undefined): void {
     const stored = this.stored;
-    if (stored) this.ctx.storage.kv.put<Stored>("machine", { ...stored, pack });
+    if (stored) this.ctx.storage.kv.put<Stored>("machine", { ...stored, pack, newUnits: 0 });
   }
 
   private async start(): Promise<void> {
@@ -438,12 +449,13 @@ export class MachineDO extends DurableObject<Env> {
       while (this.clockRun === run && Date.now() < until) {
         const asked = Date.now();
         await engine.tick(asked);
-        const silentMs = Date.now() - asked;
-        if (silentMs >= ENGINE_SILENT_MS) this.note([`a turn of the guest took ${silentMs} ms`]);
         // The engine answers and is called again without the platform looking at anything else:
         // without this timer, no browser and no other call reaches the engine or this object
-        // while the guest executes (measured on staging, 2026-12-01)
+        // while the guest executes. The clock of this object also moves only here: right after
+        // the answer it still shows the time of the call (measured on staging, 2026-12-01)
         await scheduler.wait(0);
+        const turnMs = Date.now() - asked;
+        if (turnMs >= ENGINE_SILENT_MS) this.note([`a turn of the guest took ${turnMs} ms`]);
       }
     } catch (error) {
       // Whoever stopped or replaced the engine meanwhile has taken care of the rest
@@ -462,7 +474,6 @@ export class MachineDO extends DurableObject<Env> {
     this.savedAt = this.startedAt;
     this.saveMs = 0;
     this.unattendedSince = null;
-    this.newUnits = 0;
     this.reloadWantedSince = null;
     // The alarm runs the machine from here
     await this.ctx.storage.setAlarm(Date.now());
@@ -477,7 +488,7 @@ export class MachineDO extends DurableObject<Env> {
   /** Save the machine and start this object again, so that the next connection loads the engine with the current pack. */
   private async reload(stored: Stored): Promise<void> {
     await this.unload(stored, "optimizing", "Loading compiled code. The machine continues in a moment.");
-    this.ctx.storage.kv.put<Stored>("machine", { ...stored, generation: stored.generation + 1, pack: undefined });
+    this.ctx.storage.kv.put<Stored>("machine", { ...stored, generation: stored.generation + 1, pack: undefined, newUnits: 0 });
     this.restart("new JIT modules");
   }
 
@@ -488,7 +499,9 @@ export class MachineDO extends DurableObject<Env> {
   private restart(why: string): void {
     this.note([`restarting: ${why}`]);
     this.restarting = true;
-    setTimeout(() => this.ctx.abort(`do86 restarts the machine's object: ${why}`), 0);
+    // An answer leaves this object only when what was written is stored: aborting before that
+    // took the answer with it (a caller of `optimize` got an error page)
+    void this.ctx.storage.sync().then(() => setTimeout(() => this.ctx.abort(`do86 restarts the machine's object: ${why}`), 0));
   }
 
   private async unload(stored: Stored, state: "stopped" | "optimizing", detail: string): Promise<void> {
@@ -504,6 +517,7 @@ export class MachineDO extends DurableObject<Env> {
     const { units, used } = await this.engine(stored).takeJit();
     if (units.length + used.length === 0) return;
     await updatePack(this.env.BUCKET, await packKey(emulator, stored.spec), units, used);
-    this.newUnits += units.length;
+    const now = this.stored;
+    if (now && units.length > 0) this.ctx.storage.kv.put<Stored>("machine", { ...now, newUnits: (now.newUnits ?? 0) + units.length });
   }
 }

@@ -19,21 +19,23 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
   starts the machine if a browser asked, or puts it to sleep when nobody is connected (`awake`).
   Then it runs the machine for up to 15 s (`run`) and looks after it meanwhile (`tend`: save it,
   load new JIT modules), and sets the alarm for now. The guest executes one turn of about 8 ms
-  in each call `engine.tick(Date.now())` of `run` (`Machine.turn`). The engine chains no timers:
+  in each call `engine.tick` of `run` (`Machine.turn`). The engine chains no timers:
   a machine that is not called stands still, and between two calls the engine is free for
   browsers, the network and other calls.
   A machine keeps the version of the JIT pack that its engine was loaded with (`Stored.pack`),
   also when the platform resets the object: other modules are other code, and that is a new
   isolate. To load new JIT modules the object saves the machine and restarts itself (`restart`,
   `ctx.abort`); the browser reconnects to the object that follows. It waits for 2 s without
-  input before it does. A machine that slept wakes with the newest modules.
+  input before it does. A machine that slept wakes with the newest modules, and an object that
+  the platform reset loads them too if the machine has generated enough since
+  (`Stored.newUnits`): the engine is loaded anew then in any case.
 - **`Engine`** (`src/engine/index.ts`) runs in the facet: the emulator, its clock, its storage
   (the facet's own SQLite), the screen, the network. Browsers attach to it directly: the
   WebSocket is accepted inside the facet.
 - **Storage** (`src/engine/store.ts`): one table of 64 KiB blocks, two rows per block. Kinds: guest
   RAM, video memory, device state, one per drive. A checkpoint commits an epoch; rows of a later
   epoch are deleted at the next start.
-- **Guest RAM** (Stratum `src/rust/cpu/ram.rs`): 64 KiB extents, a pool of 64 MiB in wasm memory,
+- **Guest RAM** (Stratum `src/rust/cpu/ram.rs`): 64 KiB extents, a pool of 96 MiB in wasm memory,
   the rest paged through the block store. One conversion from guest physical to host addresses.
 - **JIT**: a module covers one page and its bytes depend only on the code. The engine finds
   modules of earlier runs by SHA-256 (`src/engine/jit.ts`); the supervisor keeps them per kind of
@@ -61,10 +63,13 @@ Do not assume platform behaviour. These were measured; measure again before you 
   A timer advances them by its own delay, an I/O wait by the wait: with one `setTimeout(1)` per
   five turns, `performance.now()` moved exactly 1 ms per timer, whatever the turns took. An
   engine cannot measure how long it computed. The supervisor's `Date.now()` is true right after
-  an awaited call into the facet, in steps of a millisecond. So the supervisor tells the time
-  with every call, and the clock measures the speed of the guest over windows that last until
-  the told time has moved (`src/engine/clock.ts`). An earlier clock that measured inside the
-  engine took turns of 0.4 ms for a guest in a tight loop, 2400 of them per second.
+  an awaited timer or I/O, in steps of a millisecond; right after the answer of a call into
+  its facet it still shows the time of the call. So the supervisor awaits a timer after each
+  call and tells the engine the time with the next, and the clock measures the speed of the
+  guest over windows that last until the told time has moved (`src/engine/clock.ts`). A clock
+  that took the duration of a call from `Date.now()` before and after it measured nothing: the
+  rate jumped between its bounds. An earlier clock that measured inside the engine took turns
+  of 0.4 ms for a guest in a tight loop, 2400 of them per second.
 - **Calls between an object and its facet starve everything else.** A loop
   `await engine.tick()` whose calls each compute for milliseconds is answered and called again
   without the platform looking at anything else: no screen, no stats, no answer to `report()`
@@ -84,7 +89,10 @@ Do not assume platform behaviour. These were measured; measure again before you 
   object. Every writer syncs after 1 MiB (`SYNC_BYTES`).
 - **A facet holds about 224 MB** of wasm or JS buffers in an empty probe, and dies before 256 MB.
   A machine with a 128 MiB pool and a 1920x1080 screen ended as `exceededMemory`, again after every
-  restore, and so did Haiku with 96 MiB. The pool is 64 MiB.
+  restore, and so did Haiku with 96 MiB, on the engine of 2026-11-30. On 2026-12-01 Slax (512 MB,
+  16 MB of video memory) ran for 13 minutes with a pool of 96 MiB, ended as `exceededMemory` with
+  128 MiB, and with 160 MiB wasm memory did not grow ("Invalid typed array length"). The pool is
+  96 MiB.
 - **Another facet is not a faster place for RAM than SQLite.** An engine reaches a sibling facet
   only through the object that owns both: 7 ms per 64 KiB extent, 1.5 ms when many are asked for at
   once. A SQLite read of an extent in the engine takes 0.05 to 0.3 ms and is synchronous; a write
@@ -119,8 +127,9 @@ Do not assume platform behaviour. These were measured; measure again before you 
   a few are never moved. Cloudflare describes a detector on branch mispredictions that moves a
   Worker into a process of its own (https://blog.cloudflare.com/spectre-research-with-tu-graz/);
   an emulator looks like what it detects. Nothing in this code prevents it, and nothing here
-  tries to. A machine is saved every 5 to 60 s, keeps its JIT modules across the reset
-  (`Stored.pack`), and the browser keeps the screen while it reconnects: 1 to 2 s.
+  tries to. A machine is saved every 5 s in the first minute of an engine and every 15 to 60 s
+  later, keeps its JIT modules across the reset (`Stored.pack`), and the browser keeps the
+  screen while it reconnects: 1 to 2 s.
 - **Deploys reset running objects**, and for minutes after one, new objects are reset too
   (invocations end as `canceled`). Wait four minutes after a deploy and use new machine ids.
 - **A disk that the host stores** (`Disk`) has to return an array from `get_state`: the emulator's
@@ -128,7 +137,8 @@ Do not assume platform behaviour. These were measured; measure again before you 
 
 ## Known issues (2026-12-01)
 
-- 16 of 22 catalog systems boot within seven minutes (table in README.md).
+- 18 of 23 catalog systems boot within seven minutes (table in README.md); ReactOS, antiX and
+  Lubuntu came after that run.
 - **A machine is reset once when it begins to work hard** (see Platform facts), and it goes back
   to its last save, at most a few seconds old. Measured on 2026-12-01 with 8 cold boots of
   OpenBSD for 180 s: 7 resets. Six machines had one at 32 to 42 s, one had one at 72 s after it
@@ -144,8 +154,11 @@ Do not assume platform behaviour. These were measured; measure again before you 
   make a guest faster.
 - **AqeousOS** (2 cpus, SATA, 3.5 GB) reached its shell once and showed nothing in other runs,
   before the fixes above. Not run since.
-- **ReactOS**: "Can't load boot driver Intelide.sys". **DSL**: black 1024x768 screen. **ToaruOS**:
-  sometimes does not take the key at its boot menu. **Haiku, SliTaz**: too slow.
+- **ReactOS** stopped with "Can't load boot driver Intelide.sys" on the image `reactos-v2`, also
+  with 64 MB of RAM and without ACPI. The image `reactos-v3` reaches its desktop in under five
+  minutes: the catalog has that one. **ToaruOS**: sometimes does not take the key at its boot
+  menu. **SliTaz, Slax**: still booting after seven minutes; Slax showed a black 1280x800 screen
+  after 23 minutes.
 - **Tiny Core 15** panics ("Attempted to kill the idle task"); the catalog has version 11.
 - `exceededCpu` ended engines of Haiku, ReactOS and FreeBSD in runs where their alarms were
   broken, and Haiku once later. A cpu-bound Linux ran 177 s without it. Not understood. Browsers
