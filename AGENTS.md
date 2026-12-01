@@ -244,6 +244,9 @@ Do not assume platform behaviour. These were measured; measure again before you 
   tries to. A machine is saved every 5 s in the first minute of an engine and every 15 to 60 s
   later, keeps its JIT modules across the reset (`Stored.pack`), and the browser keeps the
   screen while it reconnects: 1 to 2 s.
+- **A deploy rolls out gradually.** For about a minute after `wrangler deploy` returns, some
+  requests reach the new version and some the one before. A script that calls a route of the
+  new version waits for several answers from it in a row first.
 - **Deploys reset running objects**, and for five minutes after one, new objects are reset too
   (invocations end as `canceled`): ten machines that were created four minutes after a deploy
   were all reset in the same second, 285 s after it. That is the documented delay of a code
@@ -293,6 +296,7 @@ bun install
 bun run typecheck
 bun run deploy:staging                      # build + wrangler deploy (staging)
 bun scripts/e2e.ts staging.do86.dev [--os a,b] [--seconds N] [--only boot]
+bun scripts/e2e.ts staging.do86.dev --cold --only boot       # from the images, not from snapshots
 DO86_ADMIN_TOKEN=... bun scripts/e2e.ts <host> --only boot --publish   # snapshots for what boots
 bun scripts/shots.ts                        # last e2e screens and boot times → the landing page
 bun scripts/images.ts                       # catalog images → R2 bucket do86-assets, images/

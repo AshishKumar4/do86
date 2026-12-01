@@ -1,6 +1,6 @@
 // Runs machines on a deployment and checks what they do, the way a browser would see it.
 //
-//   bun scripts/e2e.ts <host> [--os a,b,c] [--seconds 180] [--only boot]
+//   bun scripts/e2e.ts <host> [--os a,b,c] [--seconds 180] [--only boot] [--cold]
 //
 // For every system: create a machine, connect, wait until it shows what the system is expected
 // to show. For Linux, which has a shell on its serial port, also: run a command, reach the
@@ -35,6 +35,8 @@ const { values: options, positionals } = parseArgs({
     spec: { type: "string" },
     /** After a system has booted, publish it as the snapshot of its kind and start a second machine from that. Needs DO86_ADMIN_TOKEN. */
     publish: { type: "boolean", default: false },
+    /** Boot every system from its images, also where a snapshot of it exists: as a machine of its own kind. */
+    cold: { type: "boolean", default: false },
     /** Print the state of each machine every 30 s while it boots. */
     watch: { type: "boolean", default: false },
     parallel: { type: "string", default: "6" },
@@ -42,6 +44,14 @@ const { values: options, positionals } = parseArgs({
 });
 const host = positionals[0];
 if (!host) throw new Error("Usage: bun scripts/e2e.ts <host> [--os a,b] [--seconds 180] [--only boot]");
+
+/** The system of the catalog as a custom machine: such a machine has no snapshot to continue from. */
+function cold(os: string): { spec: object } {
+  const entry = CATALOG[os];
+  if (!entry) throw new Error(`There is no system ${os}`);
+  const { description: _description, group: _group, ...spec } = entry;
+  return { spec };
+}
 
 const run = crypto.randomUUID().slice(0, 6);
 const out = new URL(`../.scratch/${options.out}/`, import.meta.url).pathname;
@@ -406,7 +416,7 @@ async function test(os: string): Promise<Result> {
   };
 
   try {
-    const body = options.spec ? await Bun.file(options.spec).text() : JSON.stringify({ os });
+    const body = options.spec ? await Bun.file(options.spec).text() : JSON.stringify(options.cold ? cold(os) : { os });
     const created = await fetch(api(id), { method: "POST", body });
     if (!check("create", created.ok, `status ${created.status} ${created.ok ? "" : await created.text()}`)) {
       throw new Error("create");
