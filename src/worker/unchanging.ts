@@ -2,30 +2,62 @@
 // JIT pack. Every machine of a kind reads the same ones, so they are read through the cache of
 // the data centre. The bucket is asked only for what no machine here has read before.
 
-import { retried } from "../shared/retry";
+import { hedged, retried } from "../shared/retry";
 
 /** A name for the cache. Nothing answers at it. */
 const CACHE_ORIGIN = "https://bucket.do86.internal/";
 const FOREVER = "public, max-age=31536000, immutable";
-
 /**
- * The object `key`, or `range` of it, or null if there is none. `later` keeps the worker alive
- * until the cache has taken what the bucket gave.
+ * A read takes a second at most. One without an answer after this long is asked for again, past
+ * the cache, and is noted with what it waited for (see shared/retry.ts).
  */
+const SLOW_MS = 10_000;
+
+/** What a read needs of the one who asks for it. */
+export interface Reader {
+  /** Keeps the worker alive until the cache has taken what the bucket gave. */
+  later(work: Promise<unknown>): void;
+  /** Keeps a text with the machine (MachineDO.note). */
+  note(text: string): void;
+}
+
+/** The object `key`, or `range` of it, or null if there is none. */
 export async function readUnchanging(
   bucket: R2Bucket,
   key: string,
-  later: (work: Promise<unknown>) => void,
+  reader: Reader,
   range?: { offset: number; length: number },
 ): Promise<ArrayBuffer | null> {
   const url = new URL(encodeURIComponent(key), CACHE_ORIGIN);
   if (range) url.search = `?offset=${range.offset}&length=${range.length}`;
-  const cached = await caches.default.match(url);
-  if (cached) return cached.arrayBuffer();
+  const startedAt = Date.now();
+  const since = () => Date.now() - startedAt;
+  // When each of them answered, for the note about a slow read
+  const answered: Record<"cache" | "bucket" | "bucket again", number | null> = { cache: null, bucket: null, "bucket again": null };
 
-  const data = await retried(async () => (await bucket.get(key, range ? { range } : undefined))?.arrayBuffer());
-  if (!data) return null;
-  // A copy: the caller may hand its buffer on before the cache has read this one
-  later(caches.default.put(url, new Response(data.slice(0), { headers: { "Cache-Control": FOREVER } })));
+  const fromBucket = async (name: "bucket" | "bucket again") => {
+    const data = await retried(async () => (await bucket.get(key, range ? { range } : undefined))?.arrayBuffer());
+    answered[name] = since();
+    return { data: data ?? null, cached: false };
+  };
+  const throughCache = async () => {
+    const cached = await caches.default.match(url);
+    answered.cache = since();
+    return cached ? { data: await cached.arrayBuffer(), cached: true } : fromBucket("bucket");
+  };
+  const { data, cached } = await hedged(throughCache(), SLOW_MS, () => fromBucket("bucket again"));
+
+  if (since() >= SLOW_MS) {
+    const waits = Object.entries(answered).map(([name, ms]) => `${name} ${ms === null ? "no answer yet" : `after ${ms} ms`}`);
+    reader.note(`reading ${key}${url.search} took ${since()} ms: ${waits.join(", ")}`);
+  }
+  if (data && !cached) {
+    const putAt = Date.now();
+    // A copy: the caller may hand its buffer on before the cache has read this one
+    const put = caches.default.put(url, new Response(data.slice(0), { headers: { "Cache-Control": FOREVER } })).then(() => {
+      if (Date.now() - putAt >= SLOW_MS) reader.note(`the cache took ${Date.now() - putAt} ms to take ${key}${url.search}`);
+    });
+    reader.later(put);
+  }
   return data;
 }

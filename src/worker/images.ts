@@ -7,7 +7,7 @@ import type { ImageBucket } from "../engine/media";
 import type { SnapshotBucket, SnapshotManifest } from "../engine/snapshot";
 import type { Env } from "./env";
 import { retried } from "../shared/retry";
-import { readUnchanging } from "./unchanging";
+import { readUnchanging, type Reader } from "./unchanging";
 
 const PREFIX = "images/";
 const SNAPSHOT_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -44,15 +44,23 @@ export async function readSnapshotManifest(bucket: R2Bucket, format: string, nam
   return manifest?.success ? manifest.data : null;
 }
 
-/** `snapshotFormat`: the format of the snapshots that this binding reads and writes. */
-export class Images extends WorkerEntrypoint<Env, { snapshotFormat: string }> implements ImageBucket, SnapshotBucket {
+/**
+ * `snapshotFormat`: the format of the snapshots that this binding reads and writes. `machine`:
+ * the machine that reads through it, which keeps the notes about slow reads.
+ */
+export class Images extends WorkerEntrypoint<Env, { snapshotFormat: string; machine: string }> implements ImageBucket, SnapshotBucket {
+  private readonly reader: Reader = {
+    later: (work) => this.ctx.waitUntil(work),
+    note: (text) => this.ctx.waitUntil(this.env.MACHINES.getByName(this.ctx.props.machine).note([text])),
+  };
+
   snapshotManifest(name: string): Promise<SnapshotManifest | null> {
     return readSnapshotManifest(this.env.BUCKET, this.ctx.props.snapshotFormat, name);
   }
 
   async snapshotPart(name: string, revision: string, index: number): Promise<ArrayBuffer> {
     const key = snapshotPartKey(this.ctx.props.snapshotFormat, name, revision, index);
-    const part = await readUnchanging(this.env.BUCKET, key, (work) => this.ctx.waitUntil(work));
+    const part = await readUnchanging(this.env.BUCKET, key, this.reader);
     if (!part) throw new Error(`The snapshot ${name} has no part ${index}`);
     return part;
   }
@@ -77,7 +85,7 @@ export class Images extends WorkerEntrypoint<Env, { snapshotFormat: string }> im
   async read(key: string, offset: number, length: number): Promise<ArrayBuffer> {
     // An image is never written again (see copyImage in index.ts)
     const piece = key.startsWith(PREFIX)
-      ? await readUnchanging(this.env.BUCKET, key, (work) => this.ctx.waitUntil(work), { offset, length })
+      ? await readUnchanging(this.env.BUCKET, key, this.reader, { offset, length })
       : null;
     if (!piece) throw new Error(`There is no image ${key}`);
     return piece;

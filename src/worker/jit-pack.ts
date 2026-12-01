@@ -11,7 +11,7 @@
 import { z } from "zod";
 import type { JitReport } from "../engine";
 import { retried } from "../shared/retry";
-import { readUnchanging } from "./unchanging";
+import { readUnchanging, type Reader } from "./unchanging";
 import type { MachineSpec } from "../shared/catalog";
 
 /** A pack keeps this much: the modules that are worth most for their size. */
@@ -64,9 +64,6 @@ type IndexEntry = z.infer<typeof indexEntry>;
 export interface Pack {
   units: Array<IndexEntry & { code: Uint8Array }>;
 }
-
-/** Keeps the worker alive until some work of the cache is done (see readUnchanging). */
-type Later = (work: Promise<unknown>) => void;
 
 /** The version of a pack without modules. */
 export const NO_PACK = "none";
@@ -169,9 +166,9 @@ export async function newestVersion(bucket: R2Bucket, key: string): Promise<Pack
  * data centre any more: a machine that keeps a version may load it from the cache for longer
  * than the bucket has it, which is as good.
  */
-export async function readPack(bucket: R2Bucket, key: string, version: string, later: Later): Promise<Pack | null> {
+export async function readPack(bucket: R2Bucket, key: string, version: string, reader: Reader): Promise<Pack | null> {
   if (version === NO_PACK) return { units: [] };
-  const data = await readUnchanging(bucket, versionKey(key, version), later);
+  const data = await readUnchanging(bucket, versionKey(key, version), reader);
   return data ? decode(new Uint8Array(data)) : null;
 }
 
@@ -242,7 +239,7 @@ function retained<Unit extends IndexEntry>(units: Unit[]): Unit[] {
  * limit. That is a new version, the newest; a version itself never changes. Returns it. Other
  * machines update the same pack: an update that loses against one is made again.
  */
-export async function updatePack(bucket: R2Bucket, key: string, report: JitReport, phase: Phase, later: Later): Promise<PackVersion> {
+export async function updatePack(bucket: R2Bucket, key: string, report: JitReport, phase: Phase, reader: Reader): Promise<PackVersion> {
   const hashed = await Promise.all(report.units.map(async (unit) => ({ unit, hash: await sha256(unit.code) })));
   const used = new Set(report.used);
   // By the hash that the engine computed. It decides what a module is worth, never what it is
@@ -250,7 +247,7 @@ export async function updatePack(bucket: R2Bucket, key: string, report: JitRepor
 
   for (let attempt = 0; attempt < UPDATE_ATTEMPTS; attempt++) {
     const head = await readNewest(bucket, key);
-    const pack = (await readPack(bucket, key, head?.version ?? NO_PACK, later)) ?? { units: [] };
+    const pack = (await readPack(bucket, key, head?.version ?? NO_PACK, reader)) ?? { units: [] };
     const byHash = new Map(pack.units.map((unit) => [unit.hash, unit]));
     const bySource = Map.groupBy(pack.units, source);
 

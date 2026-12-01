@@ -14,6 +14,7 @@ import type { MachineSpec } from "../shared/catalog";
 import type { Env } from "./env";
 import { readSnapshotManifest } from "./images";
 import { NO_PACK, newestVersion, packKey, packModules, readPack, updatePack, type Phase } from "./jit-pack";
+import type { Reader } from "./unchanging";
 
 const ENGINE = "engine";
 const ENGINE_COMPATIBILITY_DATE = "2026-11-01";
@@ -401,6 +402,12 @@ export class MachineDO extends DurableObject<Env> {
     return Math.min(Math.max(this.saveMs / CHECKPOINT_SHARE, least), CHECKPOINT_MAX_MS);
   }
 
+  /** What this object is to a read of the bucket (see readUnchanging). */
+  private readonly reader: Reader = {
+    later: (work) => this.ctx.waitUntil(work),
+    note: (text) => this.note([text]),
+  };
+
   /** One at a time: operations that start, stop or replace the engine. */
   private exclusive<T>(task: () => Promise<T>): Promise<T> {
     const result = this.queue.then(task);
@@ -449,7 +456,7 @@ export class MachineDO extends DurableObject<Env> {
     return this.env.LOADER.get(`${engineId}-${version}-${phase}-${this.ctx.id.toString()}`, async () => {
       // Read when the loader asks, not kept: a pack is megabytes, and the objects of all
       // machines share the memory of one isolate
-      const pack = await readPack(this.env.BUCKET, key, version, (work) => this.ctx.waitUntil(work));
+      const pack = await readPack(this.env.BUCKET, key, version, this.reader);
       if (!pack) {
         this.keepPack(undefined);
         this.restart("the bucket does not keep its JIT modules any more");
@@ -467,7 +474,7 @@ export class MachineDO extends DurableObject<Env> {
           "vgabios.bin": { data: vgabios },
           ...packModules(pack, phase),
         },
-        env: { IMAGES: this.ctx.exports.Images({ props: { snapshotFormat } }) },
+        env: { IMAGES: this.ctx.exports.Images({ props: { snapshotFormat, machine: this.ctx.id.name ?? "" } }) },
         tails: [this.ctx.exports.EngineLog({ props: { machine: this.ctx.id.name ?? "" } })],
       };
     });
@@ -624,9 +631,8 @@ export class MachineDO extends DurableObject<Env> {
     if (!this.running) return;
     const report = await this.engine(stored).takeJit();
     if (report.units.length + report.used.length + report.interpreted.length === 0) return;
-    const later = (work: Promise<unknown>) => this.ctx.waitUntil(work);
     // What a guest misses before it has booted is the code of its boot
-    await updatePack(this.env.BUCKET, await packKey(stored.spec), report, this.phase(this.machine), later);
+    await updatePack(this.env.BUCKET, await packKey(stored.spec), report, this.phase(this.machine), this.reader);
     const now = this.stored;
     if (now && report.units.length > 0) {
       this.ctx.storage.kv.put<Stored>("machine", { ...now, newUnits: (now.newUnits ?? 0) + report.units.length });

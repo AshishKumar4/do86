@@ -161,6 +161,14 @@ Do not assume platform behaviour. These were measured; measure again before you 
 - **A read from R2 fails now and then** ("We encountered an internal error. Please try again.
   (10001)"). One such answer ended a machine in the middle of its boot. Reads of images and
   snapshots are tried four times (`retried` in `src/shared/retry.ts`).
+- **A read from the bucket can stall for minutes.** Two of twelve machines that started from
+  snapshots at once each waited 156 s and 212 s for one group of four parts, then went on at
+  the usual second per group; fifteen machines a few minutes later had no stall. The platform
+  sets no time limit on a subrequest. Not explained: the bucket, the cache lookup, or six
+  requests of the same invocation tree that wait for headers (cache writes count) holding the
+  others up. A read without an answer after 10 s is asked for a second time past the cache
+  (`hedged`), and the machine keeps a note of what it waited for (`reading … took …`, `the
+  cache took …`): read those notes when it happens again.
 - **New code runs interpreted until the engine is loaded again.** A cold boot of a desktop Linux
   executes new code all the time and runs at 30 to 70 million instructions per second. A machine
   from a snapshot starts with the JIT modules of the boot before it.
