@@ -27,8 +27,6 @@ const ENGINE_CPU_MS = 300_000;
  * engine computes, an invocation of this object waits for it, and no invocation lasts long.
  */
 const SLICE_MS = 15_000;
-/** A turn of the guest that takes this long is noted: nothing else happens in the engine meanwhile. */
-const ENGINE_SILENT_MS = 2_000;
 /** After a slice that failed with an engine that still answers, the next begins this much later. */
 const SLICE_RETRY_MS = 1_000;
 /**
@@ -554,15 +552,13 @@ export class MachineDO extends DurableObject<Env> {
     try {
       // Also while the machine is looked after: a guest that stands still meanwhile loses time
       while (this.clockRun === run && (Date.now() < until || tending())) {
-        const asked = Date.now();
-        await engine.tick(asked);
+        // The clock of this object is behind real time by up to two seconds here, and exact
+        // now and then: the engine keeps the time of the guest itself (see engine/clock.ts)
+        await engine.tick(Date.now());
         // The engine answers and is called again without the platform looking at anything else:
         // without this timer, no browser and no other call reaches the engine or this object
-        // while the guest executes. The clock of this object also moves only here: right after
-        // the answer it still shows the time of the call (measured on staging, 2026-12-01)
+        // while the guest executes (measured on staging, 2026-12-01)
         await scheduler.wait(0);
-        const turnMs = Date.now() - asked;
-        if (turnMs >= ENGINE_SILENT_MS) this.note([`a turn of the guest took ${turnMs} ms`]);
       }
     } catch (error) {
       // Whoever stopped or replaced the engine meanwhile has taken care of the rest

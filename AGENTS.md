@@ -95,30 +95,45 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
 
 Do not assume platform behaviour. These were measured; measure again before you rely on more.
 
-- **A facet has no clock.** `Date.now()` and `performance.now()` stand still while it computes.
-  A timer advances them by its own delay, an I/O wait by the wait: with one `setTimeout(1)` per
-  five turns, `performance.now()` moved exactly 1 ms per timer, whatever the turns took. An
-  engine cannot measure how long it computed. The supervisor's `Date.now()` is true right after
-  an awaited timer or I/O, in steps; right after the answer of a call into its facet it still
-  shows the time of the call, and several calls in a row can see no time pass. So the
-  supervisor awaits a timer after each call and tells the engine the time with the next, and
-  the clock measures the speed of the guest over windows that last until the told time has
-  moved (`src/engine/clock.ts`). A single difference of two readings says little; sums over
-  many are right. Marking a window as "not the guest" before the time had moved threw away the
-  windows that held the work: the rate jumped between 1 and 500 million instructions per second. A clock
-  that took the duration of a call from `Date.now()` before and after it measured nothing: the
-  rate jumped between its bounds. An earlier clock that measured inside the engine took turns
-  of 0.4 ms for a guest in a tight loop, 2400 of them per second.
+- **Nothing here can read real time.** In a facet, `Date.now()` and `performance.now()` stand
+  still while it computes. A timer advances them by its own delay, an I/O wait by the wait: with
+  one `setTimeout(1)` per five turns, `performance.now()` moved exactly 1 ms per timer, whatever
+  the turns took. The supervisor's clock is hardly better in the loop that runs a machine
+  (`MachineDO.run`). Traced on staging, 2026-12-01: the time that it tells the engine creeps by
+  0 to 2 ms per turn, while a turn takes 25 to 40 ms, and catches up with real time in one step
+  of 0.2 to 1.9 s about every 1.7 s. Over a few seconds the sum is right. The told time is
+  never ahead of real time.
+  - These do not make it catch up, awaited in the loop: `scheduler.wait(0)`, `wait(1)`,
+    `wait(2)`, `setTimeout`, `caches.default.match`, a call to a stateless entrypoint
+    (`ctx.exports`), asked by the supervisor or by the engine. Nor these beside the loop, not
+    awaited: a `fetch`, a call to another Durable Object, a storage write, a cache lookup. Nor
+    WebSocket traffic: a frame from the engine with every turn, a message from the client every
+    25 ms, or a tenth of the usual traffic changed nothing.
+  - These do, awaited in the loop: a call to another Durable Object, and
+    `ctx.storage.kv.put` with `ctx.storage.sync()`. Each costs about 20 ms, as much as a turn.
+    An awaited `fetch` does in part. A `fetch` or a call to another Durable Object that begins
+    before the turn and is awaited after it does not, whether every turn or every eighth.
+  - While the guest idles and the engine sleeps on its timers, the told time moves with every
+    call, by the 25 ms that a turn takes. It stands still only while the engine computes.
+  - In a plain request without a running guest, `scheduler.wait(0)` does refresh the clock. Why
+    it does not in the loop is not known; workerd's `IoContext::now` clamps to pending timers,
+    and the production timer is not public.
+  So the clock of a machine runs by itself (`src/engine/clock.ts`): guest time is work times a
+  rate, the rate is measured between two calls at which the told time had just caught up, and
+  the clock makes up for what it is off by running up to twice or half as fast. It is not held
+  to the told time: with a clock that stood still and jumped, GRUB measured the cpu's counter
+  wrong and the 10 s of its menu took 40 to 250 s (HelenOS booted in 110 to 280 s, not 23).
+  The cpu says how much of its work it interpreted, and the clock counts an interpreted
+  instruction as eight compiled ones, so a change between the two kinds of code is followed
+  with the next run. The rate is measured only over spans in which the guest computed for
+  three quarters of the time: the rest of a span with sleeps is not the guest's speed. The real
+  test is a cold boot of HelenOS: its GRUB menu counts down ten seconds in eight to ten, in
+  steps of 0.3 to 1.7 s, and the desktop is there after 18 to 24 s.
 - **A call from the owner to the engine and back costs 2.5 to 4.5 ms.** An idle OpenBSD (a tick
   every 10 ms) got 80 calls a second; a FreeBSD that idled at 1000 Hz got 220. When every run of
   the cpu and every sleep of the guest was a call, a guest that computed in turns of 8 ms spent
   a third of its time between calls, and one with a fast timer lost most of its ticks. A turn
   is 24 ms of the guest's time now, with its runs and sleeps inside one call.
-- **A timer of the engine fires early.** Against the clock of the owner, `setTimeout(50)` in the
-  engine took 40 ms with nothing else in the engine and 23 ms beside a running guest, while the
-  engine's own clock said 50 each time. A timer that is set after 70 ms of computing takes as
-  long as one that is set without. The engine cannot trust what it measures of a sleep: the time
-  that the owner tells is the truth, and the clock of the guest is held to it (`MAX_AHEAD_MS`).
 - **Calls between an object and its facet starve everything else.** A loop
   `await engine.tick()` whose calls each compute for milliseconds is answered and called again
   without the platform looking at anything else: no screen, no stats, no answer to `report()`
@@ -191,8 +206,8 @@ Do not assume platform behaviour. These were measured; measure again before you 
   instructions and device accesses in JavaScript count as several (Stratum `count_work`).
 - **Turns must stay short.** Nothing else happens in an engine during a turn. A turn is sized by
   the measured speed of the guest; the first turn after the guest changes from fast code to slow
-  code is long. A call for a turn that takes 2 s is noted with the machine
-  (`a turn of the guest took … ms`).
+  code is long. The supervisor cannot time a turn: its clock is not real time in
+  that loop.
 - **Storage writes need syncs.** About 10 MB of SQLite writes without `storage.sync()` reset the
   object. Every writer syncs after 1 MiB (`SYNC_BYTES`).
 - **A facet holds about 224 MB** of wasm or JS buffers in an empty probe, and dies before 256 MB.

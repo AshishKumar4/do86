@@ -1,76 +1,145 @@
 // The clock of the emulated hardware.
 //
-// An engine has no clock to read: Date.now() and performance.now() stand still while it
-// computes. A timer moves them by its own delay and an I/O wait by the wait, so a timer that is
-// set after a computation is due at once, and an engine that chains timers never pauses
-// (measured on Cloudflare, 2026-11-30). Real time comes from outside: the Durable Object that
-// owns the machine calls the engine for every turn of the guest and waits for it, so its clock
-// shows the time that really passed, and it tells the engine with each call (sync). Between two
-// calls the engine executed, except for what it says it waited. Within a turn the clock is the
-// cpu's: it moves with the work that the guest does, at the rate that the calls show.
+// Nothing here can read real time. In an engine, Date.now() and performance.now() stand still
+// while it computes; a timer moves them by its own delay and an I/O wait by the wait. The
+// Durable Object that owns the machine tells the time with every turn, but in the loop that runs
+// a machine its clock is hardly better: it creeps by a millisecond or two per turn and catches
+// up with real time every second or two (measured on Cloudflare, 2026-12-01; AGENTS.md lists
+// what does not make it catch up). So the time that is told is never ahead of real time, and now
+// and then it is real time.
+//
+// So the clock of a machine runs by itself. Guest time is the work of the cpu times a rate, plus
+// what the guest slept. The rate is measured between two moments at which the told time was real
+// time. From what it is told the clock also learns how far it is off, and it makes up for that
+// by running a little faster or slower. It is not set, unless it is far behind: a guest that
+// sees its time stand still and jump gets its delays wrong. GRUB measures the cpu's counter
+// against the timer for about a millisecond; with a clock that was held to the told time, the
+// ten seconds of its menu took 40 to 250.
 
-/** Guests between 1 thousand and 500 million instructions per second. */
-const MS_PER_INSTRUCTION_MIN = 2e-6;
-const MS_PER_INSTRUCTION_MAX = 1e-3;
-/** The rate is measured over at least this much time in which the guest executed. */
-const MEASURED_MS = 20;
 /**
- * How much work the cpu is given follows the measured rate, within these bounds: code and
- * devices differ a lot in what a unit of work costs, and the engine cannot tell how long a run
- * took. The first turn after the guest changes from fast code to slow is long: at most this
- * much work at the speed of the slow code.
+ * An interpreted instruction takes about this many times as long as a compiled one (77 against
+ * 825 million instructions per second for an OpenBSD boot under Node; most of a guest's work lies
+ * between). The cpu says how much of its work it interpreted, so the clock follows a change from
+ * one kind of code to the other with the next run and not a measurement later.
+ */
+const INTERPRETED_COST = 8;
+/** Milliseconds per compiled instruction: between 5 and 1000 million of them per second. */
+const RATE_MIN = 1e-6;
+const RATE_MAX = 2e-4;
+const RATE_START = 5e-6;
+/** A measurement moves the rate by this share of the ratio. The first one sets it. */
+const RATE_GAIN = 0.5;
+/**
+ * A fix is a call at which the told time is real time. It is one where the told time has just
+ * caught up (a step of CAUGHT_UP_MS). Should the told time ever move with every call, there is
+ * no such step: then, among the calls of FIX_SPAN_MS of guest time, it is the one at which the
+ * told time was furthest ahead of the clock's own count, if it moved at all there (MOVED_MS).
+ * The rate is measured between two fixes that are RATE_SPAN_MS apart, if the guest executed for
+ * RATE_BUSY_SHARE of the time between them. What is left of a span after the sleeps is not only
+ * the guest: sleeps take longer than they say, and the engine saves the machine meanwhile. Of a
+ * span that an idle Linux slept 55 % of, the rest gave 0.4 million instructions per second, and
+ * no later span corrected that.
+ */
+const CAUGHT_UP_MS = 100;
+const FIX_SPAN_MS = 1500;
+const MOVED_MS = 10;
+const RATE_SPAN_MS = 500;
+const RATE_BUSY_SHARE = 0.75;
+/**
+ * The clock makes up for what it is off by running faster or slower: by the share that the
+ * difference is of CATCH_UP_MS, within these bounds. It is set only when it is more than SET_MS
+ * behind the told time. When it is AHEAD_MAX_MS ahead of that, the rate is far off: it stands still.
+ */
+const CATCH_UP_MS = 1000;
+const SLEW_MIN = 0.5;
+const SLEW_MAX = 2;
+const SET_MS = 1000;
+const AHEAD_MAX_MS = 3000;
+/**
+ * How much work the cpu is given follows the rate, within these bounds: code and devices differ
+ * a lot in what a unit of work costs, and the engine cannot tell how long a run took.
  */
 const RUN_WORK_MIN = 2_000;
 const TURN_WORK_MAX = 6_000_000;
-/** The clock is never behind the real time that it was last told, and never further ahead than this. */
-const MAX_AHEAD_MS = 90;
 /**
  * A machine that was not called for longer than this does not see the time that passed. A guest
  * takes such a step of its clock for a hang of its own (a Linux kernel reported soft lockups of
  * 23 s and gave up on its boot medium). A turn that takes long is no stall: the guest executed.
  */
 const STALL_MS = 5_000;
+/** The cpu's clock has a limit of its own, which this clock does not use (see clock_begin in Stratum). */
+const NO_LIMIT_MS = 1e12;
 
-/** The clock of the cpu for one run of it (see clock_begin in Stratum). */
+/** What the clock needs of the cpu: its clock for one run (clock_begin in Stratum), and how much it interpreted. */
 export interface CpuClock {
   clock_begin(now: number, real: number, msPerWork: number, maxAhead: number): void;
   clock_now(): number;
   clock_end(): number;
+  get_interpreted_work(): number;
+}
+
+/** A call at which the time was told, and what the machine had done by then. */
+interface Told {
+  told: number;
+  /** How far the told time was ahead of the clock's own count. */
+  lead: number;
+  /** By how much the told time had moved since the call before. */
+  step: number;
+  effort: number;
+  idle: number;
+  instructions: number;
 }
 
 export class Clock {
-  /** Milliseconds per instruction, as measured last. */
-  msPerInstruction = 1e-4;
-  /** How often real time was told. */
+  /** How often the time was told. */
   ticks = 0;
   instructions = 0;
-  /** The share of the time that the engine computed lately. */
+  /** The share of the time in which the engine computed, and the speed of the guest then, from fix to fix. */
   busyShare = 0;
+  instructionsPerSecond = 1000 / (RATE_START * INTERPRETED_COST);
 
+  /** Guest time. */
   private virtual: number;
-  /** The real time that the clock was last told, on the scale of `virtual`. */
-  private real: number;
+  /** Guest time as the clock counts it, without what it made up. */
+  private counted: number;
+  /** The time that was told last, on the scale of guest time. */
+  private told: number;
   private origin: number | null = null;
+
+  /** Milliseconds per compiled instruction, and whether that was ever measured. */
+  private rate = RATE_START;
+  private measured = false;
+  /** Of the work of the last run, the share that was interpreted. */
+  private interpretedShare = 1;
+  /** Work, in compiled instructions (see INTERPRETED_COST), and time that the guest slept or the engine waited. */
+  private effort = 0;
+  private idle = 0;
+  private idleAtCall = 0;
+
+  /**
+   * How far real time is ahead of the clock's own count, as far as the clock knows: what the
+   * last fix said, or more if the told time was further ahead since. Real time is never less
+   * than the time that is told.
+   */
+  private lead = 0;
+  /** The fix that the rate is measured from next. */
+  private fix: Told | null = null;
+  /** The span that runs (see FIX_SPAN_MS): its call with the largest lead, and whether a fix fell into it. */
+  private best: Told | null = null;
+  private spanStart: number;
+  private spanHasFix = false;
 
   private cpu: CpuClock | null = null;
   private executing = false;
-  /** For the rate: what the guest executed, and for how long, since the rate was last measured. */
-  private workMeasured = 0;
-  private busyMeasuredMs = 0;
-  /**
-   * Since the clock was last told the time: what the guest executed, how long the engine waited
-   * for its storage, and how long the guest slept by the timers of the engine.
-   */
-  private workThisWindow = 0;
-  private waitedMs = 0;
-  private sleptMs = 0;
-  /** Something happened since then that was neither (see interrupted). */
-  private windowInterrupted = false;
+  private runMsPerInstruction = 0;
+  private interpretedBefore = 0;
 
   /** The clock starts at `startMs`: a machine that continues from a checkpoint continues its time. */
   constructor(startMs: number) {
     this.virtual = startMs;
-    this.real = startMs;
+    this.counted = startMs;
+    this.told = startMs;
+    this.spanStart = startMs;
   }
 
   attach(cpu: CpuClock): void {
@@ -80,7 +149,12 @@ export class Clock {
   /** Milliseconds that the machine has run. Never goes back. */
   readonly now = (): number => (this.executing && this.cpu ? this.cpu.clock_now() : this.virtual);
 
-  /** The work that the cpu does in `ms`, at the rate that was measured. */
+  /** What an instruction takes, for the kind of code that the guest ran last. */
+  get msPerInstruction(): number {
+    return this.rate * (1 + (INTERPRETED_COST - 1) * this.interpretedShare);
+  }
+
+  /** The work that the cpu does in `ms`. */
   workIn(ms: number): number {
     return Math.round(Math.min(Math.max(ms / this.msPerInstruction, RUN_WORK_MIN), TURN_WORK_MAX));
   }
@@ -88,7 +162,9 @@ export class Clock {
   /** The guest starts to execute. */
   beginRun(): void {
     if (!this.cpu) return;
-    this.cpu.clock_begin(this.virtual, this.real, this.msPerInstruction, MAX_AHEAD_MS);
+    this.runMsPerInstruction = this.msPerInstruction;
+    this.interpretedBefore = this.cpu.get_interpreted_work();
+    this.cpu.clock_begin(this.virtual, this.virtual, this.runMsPerInstruction * this.pace(), NO_LIMIT_MS);
     this.executing = true;
   }
 
@@ -98,85 +174,123 @@ export class Clock {
     this.virtual = this.cpu.clock_now();
     const work = this.cpu.clock_end();
     this.executing = false;
-    this.workThisWindow += work;
+    const interpreted = Math.min(Math.max(this.cpu.get_interpreted_work() - this.interpretedBefore, 0), work);
     this.instructions += work;
+    this.effort += work + (INTERPRETED_COST - 1) * interpreted;
+    this.counted += work * this.runMsPerInstruction;
+    // A run of a few instructions says little about the code that follows
+    if (work >= RUN_WORK_MIN) this.interpretedShare = interpreted / work;
     return work;
   }
 
-  /** The engine waited this long for its storage, which its clock measures: time passed without the guest. */
+  /** The engine waited this long for its storage: time passed without the guest. */
   waited(ms: number): void {
-    this.waitedMs += ms;
     this.pass(ms);
   }
 
-  /**
-   * The guest slept until a timer of the engine of `ms`. Such a timer fires early in real time,
-   * by an amount that the engine cannot know (50 ms took 40, and 23 beside a running guest). So
-   * a window with a sleep in it says nothing about the speed of the guest.
-   */
+  /** The guest slept for this long, until a timer of the engine. */
   slept(ms: number): void {
-    this.sleptMs += ms;
     this.pass(ms);
   }
 
   private pass(ms: number): void {
-    this.virtual = Math.min(this.virtual + ms, Math.max(this.virtual, this.real + MAX_AHEAD_MS));
+    this.idle += ms;
+    this.counted += ms;
+    this.virtual += ms * this.pace();
   }
 
   /** The machine stood still until the real time `realNow`: no time has passed for it. */
   resume(realNow: number): void {
-    this.origin = realNow - this.real;
-    this.windowInterrupted = true;
+    this.origin = realNow - this.told;
+    this.interrupted();
   }
 
   /**
-   * The machine did something else than execute or sleep: it saved itself or waited for storage.
-   * The time since the clock was last told the time says nothing about the speed of the guest.
+   * The engine did something else than run the guest or wait: it saved the machine. The time
+   * around it says nothing about the speed of the guest.
    */
   interrupted(): void {
-    this.windowInterrupted = true;
+    this.fix = null;
+    this.best = null;
+    this.spanStart = this.counted;
+    this.spanHasFix = false;
   }
 
-  /** The real time, in milliseconds, from a host whose clock moves. */
+  /** The time as the owner of the machine has it: not ahead of real time (see the top of this file). */
   sync(realNow: number): void {
     this.ticks++;
     this.origin ??= realNow - this.virtual;
-    let real = realNow - this.origin;
+    let told = realNow - this.origin;
 
-    // The time that is told has steps, and several turns fit into one: a window lasts until
-    // the time has moved
-    const passed = real - this.real;
-    if (passed <= 0) return;
-    // What is more than a turn and the sleep of the guest is a stall: the clock leaves it out
-    const idleMs = this.waitedMs + this.sleptMs;
-    const stalledMs = Math.max(0, passed - idleMs - STALL_MS);
-    this.origin += stalledMs;
-    const elapsed = passed - stalledMs;
-    real -= stalledMs;
-
-    if (!this.windowInterrupted && stalledMs === 0) {
-      // What the engine did not wait, it computed
-      const busy = Math.max(0, elapsed - idleMs);
-      this.busyShare += (busy / elapsed - this.busyShare) / 8;
-
-      // The times are whole milliseconds: the rate is taken over many windows
-      if (this.workThisWindow > 0 && this.sleptMs === 0) {
-        this.workMeasured += this.workThisWindow;
-        this.busyMeasuredMs += busy;
-      }
-      if (this.busyMeasuredMs >= MEASURED_MS) {
-        const measured = this.busyMeasuredMs / this.workMeasured;
-        this.msPerInstruction = Math.min(Math.max(measured, MS_PER_INSTRUCTION_MIN), MS_PER_INSTRUCTION_MAX);
-        this.workMeasured = 0;
-        this.busyMeasuredMs = 0;
-      }
+    // More than the guest slept and a turn takes: the machine was not called. The clock leaves it out
+    const idleSince = this.idle - this.idleAtCall;
+    this.idleAtCall = this.idle;
+    const stalled = Math.max(0, told - this.told - idleSince - STALL_MS);
+    if (stalled > 0) {
+      this.origin += stalled;
+      told -= stalled;
+      this.interrupted();
     }
-    this.real = real;
-    this.workThisWindow = 0;
-    this.waitedMs = 0;
-    this.sleptMs = 0;
-    this.windowInterrupted = false;
+    const step = Math.max(0, told - this.told);
+    this.told += step;
 
-    this.virtual = Math.max(this.virtual, real);
+    const call: Told = {
+      told: this.told,
+      lead: this.told - this.counted,
+      step,
+      effort: this.effort,
+      idle: this.idle,
+      instructions: this.instructions,
+    };
+    if (call.lead > this.lead) this.lead = call.lead;
+    if (step >= CAUGHT_UP_MS) {
+      this.fixed(call);
+      this.spanHasFix = true;
+    }
+    if (!this.best || call.lead > this.best.lead) this.best = call;
+    if (this.counted - this.spanStart >= FIX_SPAN_MS) {
+      if (!this.spanHasFix && this.best.step >= MOVED_MS) this.fixed(this.best);
+      this.best = null;
+      this.spanStart = this.counted;
+      this.spanHasFix = false;
+    }
+
+    // What the clock takes real time to be can be wrong, and the told time cannot be ahead of it
+    if (this.told - this.virtual > SET_MS) this.virtual = this.told - SET_MS;
+  }
+
+  /** At the call `at`, the told time was real time. */
+  private fixed(at: Told): void {
+    this.lead = at.lead;
+    if (!this.fix) this.fix = at;
+    else if (at.told - this.fix.told >= RATE_SPAN_MS) {
+      this.measure(this.fix, at);
+      this.fix = at;
+    }
+  }
+
+  /** The rate, from what the machine did between two fixes. */
+  private measure(from: Told, to: Told): void {
+    const span = to.told - from.told;
+    const busy = Math.max(0, span - (to.idle - from.idle));
+    const effort = to.effort - from.effort;
+    this.busyShare = Math.min(busy / span, 1);
+    if (effort <= 0 || busy < RATE_BUSY_SHARE * span) return;
+    this.instructionsPerSecond = ((to.instructions - from.instructions) / busy) * 1000;
+    const rate = Math.min(Math.max(busy / effort, RATE_MIN), RATE_MAX);
+    // By ratio: the rate comes back from a tenth as fast as it falls to a tenth
+    this.rate *= (rate / this.rate) ** (this.measured ? RATE_GAIN : 1);
+    this.measured = true;
+  }
+
+  /** How far guest time is behind real time, as far as the clock knows; negative if it is ahead. */
+  private behind(): number {
+    return this.counted + this.lead - this.virtual;
+  }
+
+  /** How fast guest time runs against the clock's own count. */
+  private pace(): number {
+    if (this.virtual - this.told >= AHEAD_MAX_MS) return 0;
+    return Math.min(Math.max(1 + this.behind() / CATCH_UP_MS, SLEW_MIN), SLEW_MAX);
   }
 }

@@ -712,7 +712,7 @@ export class Machine {
     const ram = this.cpu.ram_get_stats();
     return statsFrom({
       uptimeSeconds: this.clock.now() / 1000,
-      instructionsPerSecond: 1000 / this.clock.msPerInstruction,
+      instructionsPerSecond: this.clock.instructionsPerSecond,
       busyShare: this.clock.busyShare,
       instructions: this.clock.instructions,
       turns: this.turns,

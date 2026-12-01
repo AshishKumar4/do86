@@ -46,10 +46,12 @@ much interpreted work they would have saved, and the best 4 MB are loaded the ne
 engine restarts. A restart takes 2 to 4 s and keeps the screen. Machines that boot the same
 images share their modules.
 
-**The engine has no clock.** Inside a facet, time stands still while code runs. The Durable
-Object calls the engine once per turn (about 24 ms of guest time) and passes the real time with
-each call. Within a turn the CPU runs, and sleeps where the guest idles; guest time follows the
-instructions executed.
+**Nothing can read real time.** Inside a facet, time stands still while code runs, and the
+clock of the Durable Object around it catches up with real time only every second or two. So
+the clock of a machine runs by itself: guest time is the work of the CPU times a measured rate.
+The Durable Object calls the engine once per turn (about 24 ms of guest time) and passes its
+time with each call; where that has just caught up, the engine measures its rate and corrects
+its clock, by running a little faster or slower.
 
 **Storage is one table of 64 KiB blocks** with two rows per block. Writes never touch the row
 of the last checkpoint, and a checkpoint is one small write that commits everything since the
@@ -66,57 +68,64 @@ wrote, in 4 MB parts. A new machine copies the parts into its database as its fi
 ## Systems
 
 The catalog is in [`src/shared/catalog.ts`](src/shared/catalog.ts). You can also boot your own
-image from a URL. This is what `scripts/e2e.ts` saw on my staging deployment on 2026-12-01, with
-seven minutes per system, eight at a time, booting from the images without snapshots. A
-graphical system counts as booted when its screen shows detail, not at the first pixel.
+image from a URL.
 
-| System | Result |
+This is what `scripts/e2e.ts --cold` saw on my staging deployment on 2026-12-01: every system
+booted from its images, without its snapshot, eight at a time. The numbers are from the second
+to the fourth boot of each system. The first boot of an image that nobody has booted before runs
+interpreted and takes longer (Linux 6.8: 29 s, FreeBSD: 310 s); it leaves its compiled code for
+the ones after it. A graphical system counts as booted when its screen shows detail, not at the
+first pixel.
+
+| System | Cold boot |
 |---|---|
-| FreeDOS, MikeOS, ELKS | Prompt in 1 to 2 s |
-| AqeousOS | Shell in 3 s |
-| Linux 6.8, Linux 4 | Shell in 4 s and 15 s |
-| KolibriOS, Tilck | Desktop and console in 14 s |
-| HelenOS | Desktop in 22 s |
-| MINIX 3 | Login in 38 s |
-| Redox | Login in 41 s |
-| 9front | Desktop in 68 s |
-| ReactOS | Desktop in 71 s |
-| OpenBSD | Login in 106 s |
-| NetBSD | Login in 133 s |
-| SerenityOS | Desktop in 161 s |
-| Tiny Core Linux 11 | Desktop in 172 s |
-| Damn Small Linux | X in 290 s |
-| Haiku | Desktop in 350 s |
-| FreeBSD | Login in 246 s in a later run, not within seven minutes in this one |
-| ToaruOS | Stuck at its boot menu in this run |
-| antiX 26, Lubuntu 18.04, Slax 12 | Desktop after about 30 minutes |
-| SliTaz | Still booting after seven minutes |
+| FreeDOS, MikeOS, ELKS | Prompt in 1 to 3 s |
+| Linux 6.8 | Shell in 4 to 11 s |
+| AqeousOS | Shell in 5 to 15 s |
+| ToaruOS | Desktop in 9 to 13 s |
+| Linux 4, Tilck | Shell and console in 12 to 17 s |
+| KolibriOS | Desktop in 17 to 21 s |
+| HelenOS | Desktop in 22 to 24 s |
+| MINIX 3 | Login in 36 to 54 s |
+| Redox | Login in 46 to 52 s |
+| SerenityOS | Desktop in 42 to 83 s |
+| ReactOS | Desktop in 50 to 81 s |
+| 9front | Desktop in 50 to 77 s |
+| OpenBSD | Login in 92 to 130 s |
+| NetBSD | Login in 54 to 165 s |
+| Tiny Core Linux 11 | Desktop in 128 to 163 s |
+| Damn Small Linux | X in 99 to 298 s |
+| FreeBSD | Login in 172 to 247 s |
+| Haiku | Desktop in 202 to 255 s |
+| SliTaz | Desktop in 402 to 411 s |
+| antiX 26, Lubuntu 18.04, Slax 12 | Desktop after 30 to 45 minutes |
 
-With a snapshot, a new machine does not boot: it continues where the published one was. These
-are the times from the creation of a machine until it was there, in the same run:
+With a snapshot, a new machine does not boot: it continues where the published one was. Every
+catalog system has one. These are the times from the creation of a machine until it was there,
+with all 25 started at once:
 
 | System | From its snapshot |
 |---|---|
-| FreeDOS, MikeOS, ELKS | 1.4 to 2 s |
-| KolibriOS, Tilck, NetBSD | 3 to 4 s |
-| 9front, Linux 4, Linux 6.8 | 4 to 5 s |
-| Tiny Core Linux 11, OpenBSD, Damn Small Linux, FreeBSD, HelenOS | 7 to 8 s |
-| MINIX 3 | 10 s |
-| SerenityOS, ReactOS, Redox | 14 to 15 s |
-| Haiku | 56 s (505 MB to copy) |
-| antiX 26 | 25 to 33 s |
-| Slax 12 | 27 to 63 s |
-| Lubuntu 18.04 | 39 to 85 s |
+| FreeDOS, MikeOS, ELKS | 1 s |
+| AqeousOS, KolibriOS, Tilck, NetBSD, 9front | 2 s |
+| Linux 6.8, Linux 4 | 3 s |
+| OpenBSD, FreeBSD, Damn Small Linux, HelenOS | 4 to 6 s |
+| SerenityOS, Tiny Core Linux 11, ToaruOS, ReactOS | 5 to 10 s |
+| MINIX 3, Redox | 10 to 12 s |
+| Haiku | 21 to 33 s |
+| SliTaz, Slax 12 | 25 to 32 s |
+| antiX 26, Lubuntu 18.04 | 37 to 58 s |
 
-The three Linux desktops are there for this reason. A cold boot of a current desktop Linux runs
-almost only code that the JIT has not compiled before, at 30 to 70 million instructions per
-second, and takes half an hour. From a snapshot the desktop is there within a minute or so, with the
-compiled code of the boot before it. It is still a slow PC: the desktop answers, a browser in it
-is a test of patience.
+The three Linux desktops are there for this reason. A cold boot of a current desktop Linux takes
+half an hour or more. From a snapshot the desktop is there within a minute, with the compiled
+code of the machines before it. It is still a slow PC: the desktop answers, a browser in it is a
+test of patience.
+
+A snapshot belongs to a format, not to a build: it survives every change of do86 or of the
+emulator that leaves the saved state alone. The compiled code of a system is kept the same way.
 
 On Linux the test also checks the serial shell, DHCP, HTTP, a TCP connection to another port, a
-save and restore with the memory intact, and a reload of the engine with compiled code: a shell
-loop that took 10 to 19 s ran in 3.5 s afterwards.
+save and restore with the memory intact, and a reload of the engine with compiled code.
 
 ## Run your own
 
