@@ -25,11 +25,6 @@ const ENGINE_CPU_MS = 300_000;
  * engine computes, an invocation of this object waits for it, and no invocation lasts long.
  */
 const SLICE_MS = 15_000;
-/** The screen is sent to the browsers this often at most, and takes at most this share of the time. */
-const FRAME_MS = 1000 / 30;
-const SCREEN_SHARE = 0.2;
-/** How often the engine is asked whether somebody watches. */
-const UNWATCHED_MS = 500;
 /** A turn of the guest that takes this long is noted: nothing else happens in the engine meanwhile. */
 const ENGINE_SILENT_MS = 2_000;
 /** After a slice that failed with an engine that still answers, the next begins this much later. */
@@ -116,11 +111,6 @@ export class MachineDO extends DurableObject<Env> {
   private restarting = false;
   /** Counts the slices that were begun or ended from outside: only the last one runs the machine. */
   private clockRun = 0;
-  /** When the screen was last sent to the browsers, and how long to wait until the next time. */
-  private shownAt = 0;
-  private showEveryMs = FRAME_MS;
-  /** What sending the screen costs, averaged. */
-  private showMs = 0;
   private queue: Promise<void> = Promise.resolve();
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -469,31 +459,17 @@ export class MachineDO extends DurableObject<Env> {
     const run = ++this.clockRun;
     const engine = this.engine(stored);
     try {
-      let elsewhereMs = 0;
       // Also while the machine is looked after: a guest that stands still meanwhile loses time
       while (this.clockRun === run && (Date.now() < until || tending())) {
         const asked = Date.now();
-        await engine.tick(asked, elsewhereMs);
-        elsewhereMs = 0;
+        await engine.tick(asked);
         // The engine answers and is called again without the platform looking at anything else:
         // without this timer, no browser and no other call reaches the engine or this object
         // while the guest executes. The clock of this object also moves only here: right after
         // the answer it still shows the time of the call (measured on staging, 2026-12-01)
         await scheduler.wait(0);
-        const now = Date.now();
-        if (now - asked >= ENGINE_SILENT_MS) this.note([`a turn of the guest took ${now - asked} ms`]);
-
-        if (now - this.shownAt >= this.showEveryMs) {
-          const watched = await engine.show();
-          await scheduler.wait(0);
-          this.shownAt = now;
-          // The clock of this object moves in steps, so one measurement says little: on average
-          // they are right. The engine is told with the next turn that this was not the guest
-          elsewhereMs = Date.now() - now;
-          this.showMs += (elsewhereMs - this.showMs) / 8;
-          // The screen gets a share of the time: one that is expensive to send is sent less often
-          this.showEveryMs = watched ? Math.max(FRAME_MS, this.showMs / SCREEN_SHARE) : UNWATCHED_MS;
-        }
+        const turnMs = Date.now() - asked;
+        if (turnMs >= ENGINE_SILENT_MS) this.note([`a turn of the guest took ${turnMs} ms`]);
       }
     } catch (error) {
       // Whoever stopped or replaced the engine meanwhile has taken care of the rest

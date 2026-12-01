@@ -11,6 +11,12 @@ const TILE_WIDTH = 64;
 const TILE_HEIGHT = 16;
 /** Screens larger than this are not sent. */
 const MAX_PIXELS = 1920 * 1200;
+/**
+ * One frame carries at most this many pixels; what is left of a larger change follows in the
+ * next frames. Packing a whole screen takes tens of milliseconds in which the guest does not
+ * execute, and a guest that redraws all the time would pay that thirty times a second.
+ */
+const FRAME_PIXELS_MAX = 128 * 1024;
 /** Fast compression: the cost is paid on every frame. */
 const DEFLATE = { level: 1 } as const;
 
@@ -26,6 +32,10 @@ export class Display implements ScreenAdapter {
   private rects: Rect[] = [];
   private pixels = new Uint8Array(0);
   private pixelBytes = 0;
+  /** What the device drew last, and the rows of the screen that the browsers may not have yet. */
+  private layers: ScreenLayer[] = [];
+  private pendingTop = 0;
+  private pendingBottom = 0;
 
   private columns = 0;
   private rows = 0;
@@ -49,6 +59,7 @@ export class Display implements ScreenAdapter {
       this.textChanged = false;
       return this.text();
     }
+    this.takePending();
     if (this.rects.length === 0) return null;
     return this.frame(false, this.rects, this.pixels.subarray(0, this.pixelBytes));
   }
@@ -86,24 +97,43 @@ export class Display implements ScreenAdapter {
 
   update_buffer(layers: ScreenLayer[]): void {
     if (this.shown.length === 0) return;
-
+    this.layers = layers;
     for (const layer of layers) {
+      const { top, height } = this.visibleRows(layer);
+      if (top >= height) continue;
+      const empty = this.pendingTop >= this.pendingBottom;
+      this.pendingTop = empty ? layer.screen_y + top : Math.min(this.pendingTop, layer.screen_y + top);
+      this.pendingBottom = empty ? layer.screen_y + height : Math.max(this.pendingBottom, layer.screen_y + height);
+    }
+  }
+
+  /** The rows of a layer that are on the screen and in its buffer: a guest that pans puts layers partly outside. */
+  private visibleRows(layer: ScreenLayer): { top: number; height: number } {
+    return {
+      top: Math.max(0, -layer.screen_y, -layer.buffer_y),
+      height: Math.min(layer.buffer_height, this.height - layer.screen_y, layer.image_data.height - layer.buffer_y),
+    };
+  }
+
+  /** Compare the pending rows with what the browsers have and take what differs, up to a frame's worth. */
+  private takePending(): void {
+    // Several layers are a small planar screen: it goes out whole
+    const limit = this.layers.length === 1 ? FRAME_PIXELS_MAX * 3 : Infinity;
+
+    for (const layer of this.layers) {
+      // Its memory was replaced when the memory of the emulator grew: the device draws again
+      if (layer.image_data.data.length === 0) continue;
       const source = new Uint32Array(
         layer.image_data.data.buffer,
         layer.image_data.data.byteOffset,
         layer.image_data.data.byteLength >> 2,
       );
       const stride = layer.image_data.width;
-      // The part of the layer that is on the screen and in the buffer: a guest that pans puts
-      // layers partly outside
+      const rows = this.visibleRows(layer);
       const left = Math.max(0, -layer.screen_x, -layer.buffer_x);
-      const top = Math.max(0, -layer.screen_y, -layer.buffer_y);
       const width = Math.min(layer.buffer_width, this.width - layer.screen_x, stride - layer.buffer_x);
-      const height = Math.min(
-        layer.buffer_height,
-        this.height - layer.screen_y,
-        layer.image_data.height - layer.buffer_y,
-      );
+      const top = Math.max(rows.top, this.pendingTop - layer.screen_y);
+      const height = Math.min(rows.height, this.pendingBottom - layer.screen_y);
 
       for (let bandY = top; bandY < height; bandY += TILE_HEIGHT) {
         const bandHeight = Math.min(TILE_HEIGHT, height - bandY);
@@ -127,8 +157,15 @@ export class Display implements ScreenAdapter {
           }
         }
         endRun(width);
+
+        if (this.pixelBytes >= limit) {
+          this.pendingTop = y + bandHeight;
+          return;
+        }
       }
     }
+    this.pendingTop = 0;
+    this.pendingBottom = 0;
   }
 
   private tileDiffers(
@@ -165,6 +202,7 @@ export class Display implements ScreenAdapter {
     // The browsers showed the other mode, so they have nothing of this one
     this.textChanged = true;
     this.shown.fill(0);
+    this.layers = [];
   }
 
   set_size_graphical(width: number, height: number): void {
@@ -175,6 +213,7 @@ export class Display implements ScreenAdapter {
     // No pixel of the device is 0 (alpha is always set), so everything counts as changed
     this.shown = new Uint32Array(this.width * this.height);
     this.pixels = new Uint8Array(this.width * this.height * 3);
+    this.layers = [];
   }
 
   set_size_text(columns: number, rows: number): void {

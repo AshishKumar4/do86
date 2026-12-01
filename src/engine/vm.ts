@@ -74,7 +74,7 @@ export interface MachineEvents {
   status(state: MachineState, detail: string): void;
   serial(data: Uint8Array): void;
   pointer(absolute: boolean): void;
-  /** A turn ended. */
+  /** A turn ended: the screen may have changed. */
   turn(): void;
   /** The guest of `machine` switched itself off. */
   poweredOff(machine: Machine): void;
@@ -315,14 +315,13 @@ export class Machine {
   }
 
   /**
-   * One turn of the guest, at the real time `realNow`. Since the turn before, the engine spent
-   * `elsewhereMs` on other work than the guest (see Clock). The machine executes only in
+   * One turn of the guest, at the real time `realNow` (see Clock). The machine executes only in
    * these calls: the object that owns it waits for each, so the guest never runs unattended, and
    * between two calls the engine is free for the browser, the network and its timers. A guest
    * that has nothing to do sleeps in the call until a device wakes it.
    */
-  turn(realNow: number, elsewhereMs: number): Promise<void> {
-    this.turning ??= this.takeTurn(realNow, elsewhereMs).finally(() => {
+  turn(realNow: number): Promise<void> {
+    this.turning ??= this.takeTurn(realNow).finally(() => {
       this.turning = null;
     });
     return this.turning;
@@ -333,7 +332,7 @@ export class Machine {
     return this.state !== "running" || !this.resume || this.poweringOff;
   }
 
-  private async takeTurn(realNow: number, elsewhereMs: number): Promise<void> {
+  private async takeTurn(realNow: number): Promise<void> {
     // A machine that stands still keeps no time: a guest takes a step of its clock for a hang
     if (this.stands()) {
       this.stood = true;
@@ -343,7 +342,6 @@ export class Machine {
       this.stood = false;
       this.clock.resume(realNow);
     }
-    this.clock.waited(elsewhereMs);
     this.clock.sync(realNow);
 
     const idleMs = this.idleUntil - this.clock.now();

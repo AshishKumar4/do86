@@ -36,6 +36,7 @@ export interface Report {
   stats: Stats | null;
 }
 
+const FRAME_INTERVAL_MS = 1000 / 30;
 const STATS_INTERVAL_MS = 1000;
 /** A browser gets this many screen updates before it has to say that it drew one. */
 const MAX_UNDRAWN_UPDATES = 4;
@@ -68,6 +69,7 @@ export class Engine extends DurableObject<Env> {
   private lastInputAt = 0;
   private serialHistory = new Uint8Array(0);
 
+  private lastFrameAt = 0;
   private lastStatsAt = 0;
   private framesSent = 0;
   private frameBytesSent = 0;
@@ -102,31 +104,11 @@ export class Engine extends DurableObject<Env> {
   }
 
   /**
-   * One turn of the guest (Machine.turn). `realNow` is the real time and `elsewhereMs` how long
-   * the engine was busy with other calls since the last turn: an engine cannot read a clock for
-   * itself (see Clock). The object that owns the machine calls this again and again.
+   * One turn of the guest (Machine.turn). `realNow` is the real time, which an engine cannot
+   * read for itself (see Clock). The object that owns the machine calls this again and again.
    */
-  tick(realNow: number, elsewhereMs: number): Promise<void> {
-    return this.machine?.turn(realNow, elsewhereMs) ?? scheduler.wait(STANDING_MS);
-  }
-
-  /**
-   * Send the browsers what changed on the screen. Returns false if nobody watches. Comparing
-   * and packing a screen takes milliseconds in which the guest does not execute: the object
-   * that owns the machine calls this between two turns, as often as it can afford, and tells
-   * the next turn how long it took (MachineDO.run).
-   */
-  show(): boolean {
-    const machine = this.machine;
-    if (!machine || this.viewers.size === 0) return false;
-    const update = machine.display.capture();
-    if (update) {
-      const encoded = encodeServerMessage(update);
-      this.framesSent++;
-      this.frameBytesSent += encoded.length;
-      for (const viewer of this.viewers) this.showScreen(viewer, encoded);
-    }
-    return true;
+  tick(realNow: number): Promise<void> {
+    return this.machine?.turn(realNow) ?? scheduler.wait(STANDING_MS);
   }
 
   /** Save the machine. It continues to run afterwards. */
@@ -341,6 +323,7 @@ export class Engine extends DurableObject<Env> {
       this.setStatus("failed", error instanceof Error ? error.message : String(error));
       throw error;
     }
+    this.lastFrameAt = 0;
     this.lastStatsAt = 0;
     this.lastInputAt = this.machine.now();
     // The screen is a new one
@@ -418,6 +401,18 @@ export class Engine extends DurableObject<Env> {
     const machine = this.machine;
     if (!machine) return;
     const now = machine.now();
+
+    // A frame is bounded work (see Display): the guest pays for it in its turn
+    if (this.viewers.size > 0 && now - this.lastFrameAt >= FRAME_INTERVAL_MS) {
+      this.lastFrameAt = now;
+      const update = machine.display.capture();
+      if (update) {
+        const encoded = encodeServerMessage(update);
+        this.framesSent++;
+        this.frameBytesSent += encoded.length;
+        for (const viewer of this.viewers) this.showScreen(viewer, encoded);
+      }
+    }
 
     if (now - this.lastStatsAt >= STATS_INTERVAL_MS) {
       const seconds = (now - this.lastStatsAt) / 1000;

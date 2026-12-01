@@ -86,12 +86,13 @@ Do not assume platform behaviour. These were measured; measure again before you 
   clock leaves out a gap of more than 5 s between two calls (`STALL_MS`). A long turn is no
   stall: clipping at half a second made ReactOS lose a third of its time while it paged in. The
   clock of a guest is behind real time by the stalls it had.
-- **The screen is not sent in a turn.** Comparing and packing a 1024x768 screen takes
-  milliseconds. Inside the turn it counted as the guest executing: the measured speed fell to the
-  lowest bound (the page showed "1 MIPS"), turns shrank to their minimum, and a Linux that
-  animated its boot screen crawled. The supervisor calls `engine.show` between turns, at most 30
-  times a second and for at most a fifth of the time, and tells the next turn how long that
-  took (`MachineDO.run`, `elsewhereMs`).
+- **A frame of the screen is bounded work.** Comparing and packing a whole 1024x768 screen takes
+  tens of milliseconds in which the guest does not execute, and the engine cannot measure
+  them: they count as the guest's time, the measured speed falls, and turns shrink. A frame
+  carries at most 128 thousand pixels; the rest of a large change follows in the next frames
+  (`src/engine/display.ts`). Timing the screen from the supervisor does not work: its clock
+  moves in steps (see above), and two tries with it made the measured rate jump between 1 and
+  500 million instructions per second.
 - **The time of the guest is computed in the cpu.** A guest that reads a timer in a loop (RDTSC,
   the APIC timer: every delay loop of a kernel) made tens of millions of calls per second from
   WebAssembly into JavaScript for the time. During a turn the clock is in Stratum
