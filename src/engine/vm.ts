@@ -21,7 +21,7 @@ import v86Wasm from "./v86.wasm";
  * Measured on staging on 2026-12-01 with Slax (512 MB, 16 MB of video memory): 96 MiB ran for
  * 13 minutes, 128 MiB ended as `exceededMemory`, and wasm memory did not grow to hold 160 MiB.
  */
-const RAM_POOL_BYTES = 96 * 1024 * 1024;
+const RAM_POOL_BYTES = 64 * 1024 * 1024;
 
 /** A call for a turn of a machine that does not run is answered after this long. */
 export const STANDING_MS = 30;
@@ -73,7 +73,7 @@ export interface MachineEvents {
   status(state: MachineState, detail: string): void;
   serial(data: Uint8Array): void;
   pointer(absolute: boolean): void;
-  /** A turn ended: the screen may have changed. */
+  /** A turn ended. */
   turn(): void;
   /** The guest of `machine` switched itself off. */
   poweredOff(machine: Machine): void;
@@ -183,7 +183,7 @@ export class Machine {
       bios: { buffer: seabios },
       vga_bios: { buffer: vgabios },
       memory_size: spec.memoryMb * 1024 * 1024,
-      memory_pool_size: RAM_POOL_BYTES,
+      memory_pool_size: Number(/#pool(\d+)/.exec(spec.name)?.[1] ?? RAM_POOL_BYTES / 1048576) * 1048576, // PROBE
       vga_memory_size: spec.videoMemoryMb * 1024 * 1024,
       cpu_count: spec.cpus,
       acpi: spec.acpi,
@@ -322,6 +322,12 @@ export class Machine {
       this.turning = null;
     });
     return this.turning;
+  }
+
+  /** The engine does something else than run the guest from the real time `realNow` until the next turn. */
+  pause(realNow: number): void {
+    this.clock.sync(realNow);
+    this.clock.interrupted();
   }
 
   private async takeTurn(realNow: number): Promise<void> {

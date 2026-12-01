@@ -75,6 +75,12 @@ Do not assume platform behaviour. These were measured; measure again before you 
   without the platform looking at anything else: no screen, no stats, no answer to `report()`
   for as long as the guest executed. One `await scheduler.wait(0)` per call lets the rest
   through (`MachineDO.run`).
+- **The screen is not sent in a turn.** Comparing and packing a 1024x768 screen takes
+  milliseconds. Inside the turn it counted as the guest executing: the measured speed fell to the
+  lowest bound (the page showed "1 MIPS"), turns shrank to their minimum, and a Linux that
+  animated its boot screen crawled. The supervisor calls `engine.show` between turns, at most 30
+  times a second and for at most a fifth of the time (`MachineDO.run`), and the clock leaves it
+  out (`Machine.pause`).
 - **The time of the guest is computed in the cpu.** A guest that reads a timer in a loop (RDTSC,
   the APIC timer: every delay loop of a kernel) made tens of millions of calls per second from
   WebAssembly into JavaScript for the time. During a turn the clock is in Stratum
@@ -140,8 +146,8 @@ Do not assume platform behaviour. These were measured; measure again before you 
 
 ## Known issues (2026-12-01)
 
-- 18 of 23 catalog systems boot within seven minutes (table in README.md); ReactOS, antiX and
-  Lubuntu came after that run.
+- 19 of 25 catalog systems boot within seven minutes (table in README.md). Not FreeBSD, ToaruOS,
+  SliTaz, Slax, antiX, Lubuntu.
 - **A machine is reset once when it begins to work hard** (see Platform facts), and it goes back
   to its last save, at most a few seconds old. Measured on 2026-12-01 with 8 cold boots of
   OpenBSD for 180 s: 7 resets. Six machines had one at 32 to 42 s, one had one at 72 s after it

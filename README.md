@@ -76,25 +76,27 @@ graphical system counts as booted when its screen shows detail, not at the first
 
 | System | Result |
 |---|---|
-| FreeDOS, MikeOS, ELKS | Prompt in 1 to 3 s |
-| AqeousOS | Shell in 14 s |
-| Tilck | Console in 16 s |
-| Linux 6.8, Linux 4 | Shell in 21 s and 19 s |
-| KolibriOS | Desktop in 23 s |
-| MINIX 3 | Login in 73 s |
-| Redox | Login in 100 s |
-| 9front | Desktop in 125 s |
-| NetBSD | Login in 174 s |
-| Tiny Core Linux 11 | Desktop in 210 s |
-| HelenOS | Desktop in 215 s |
-| OpenBSD | Login in 262 s, in 142 s when it boots alone |
-| SerenityOS | Desktop in 300 s |
-| Damn Small Linux | X in 357 s |
-| Haiku | Desktop in 391 s |
+| FreeDOS, MikeOS, ELKS | Prompt in 1 to 2 s |
+| AqeousOS | Shell in 3 s |
+| Linux 6.8, Linux 4 | Shell in 4 s and 15 s |
+| KolibriOS, Tilck | Desktop and console in 14 s |
+| HelenOS | Desktop in 22 s |
+| MINIX 3 | Login in 38 s |
+| Redox | Login in 41 s |
+| 9front | Desktop in 68 s |
+| ReactOS | Desktop in 71 s |
+| OpenBSD | Login in 106 s |
+| NetBSD | Login in 133 s |
+| SerenityOS | Desktop in 161 s |
+| Tiny Core Linux 11 | Desktop in 172 s |
+| Damn Small Linux | X in 290 s |
+| Haiku | Desktop in 350 s |
 | FreeBSD | Starting its services after seven minutes |
 | ToaruOS | Stuck at its boot menu in this run |
-| SliTaz, Slax | Still booting after seven minutes |
-| ReactOS | Desktop in under five minutes, on a newer image than in that run |
+| SliTaz, Slax, antiX, Lubuntu | Still booting after seven minutes |
+
+With a snapshot, a new machine does not boot: it continues where the published one was. Linux
+was at its prompt 6.7 s after its machine was created.
 
 On Linux the test also checks the serial shell, DHCP, HTTP, a TCP connection to another port, a
 save and restore with the memory intact, and a reload of the engine with compiled code: a shell

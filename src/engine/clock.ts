@@ -116,10 +116,7 @@ export class Clock {
     const elapsed = real - this.real;
     if (elapsed <= 0) return;
 
-    if (this.windowInterrupted) {
-      this.workMeasured = 0;
-      this.busyMeasuredMs = 0;
-    } else {
+    if (!this.windowInterrupted) {
       // What the engine did not wait, it computed
       const busy = Math.max(0, elapsed - this.waitedMs);
       this.busyShare += (busy / elapsed - this.busyShare) / 8;

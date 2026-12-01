@@ -25,6 +25,11 @@ const ENGINE_CPU_MS = 300_000;
  * engine computes, an invocation of this object waits for it, and no invocation lasts long.
  */
 const SLICE_MS = 15_000;
+/** The screen is sent to the browsers this often at most, and takes at most this share of the time. */
+const FRAME_MS = 1000 / 30;
+const SCREEN_SHARE = 0.2;
+/** How often the engine is asked whether somebody watches. */
+const UNWATCHED_MS = 500;
 /** A turn of the guest that takes this long is noted: nothing else happens in the engine meanwhile. */
 const ENGINE_SILENT_MS = 2_000;
 /** After a slice that failed with an engine that still answers, the next begins this much later. */
@@ -107,6 +112,9 @@ export class MachineDO extends DurableObject<Env> {
   private restarting = false;
   /** Counts the slices that were begun or ended from outside: only the last one runs the machine. */
   private clockRun = 0;
+  /** When the screen was last sent to the browsers, and how long to wait until the next time. */
+  private shownAt = 0;
+  private showEveryMs = FRAME_MS;
   private queue: Promise<void> = Promise.resolve();
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -210,7 +218,10 @@ export class MachineDO extends DurableObject<Env> {
   publish(): Promise<SnapshotManifest> {
     return this.exclusive(async () => {
       const stored = this.machine;
-      if (stored.os === null || !this.running) throw new Error("Only a running machine of the catalog has a snapshot");
+      if (stored.os === null) throw new Error("Only a machine of the catalog has a snapshot");
+      // A machine that was just loaded again continues from its last save first
+      await this.loadedEngine(stored);
+      await this.start();
       await this.collectJit(stored);
       const manifest = await this.engine(stored).publish(stored.os);
       if (!manifest) throw new Error("The machine does not run");
@@ -457,8 +468,16 @@ export class MachineDO extends DurableObject<Env> {
         // while the guest executes. The clock of this object also moves only here: right after
         // the answer it still shows the time of the call (measured on staging, 2026-12-01)
         await scheduler.wait(0);
-        const turnMs = Date.now() - asked;
-        if (turnMs >= ENGINE_SILENT_MS) this.note([`a turn of the guest took ${turnMs} ms`]);
+        const now = Date.now();
+        if (now - asked >= ENGINE_SILENT_MS) this.note([`a turn of the guest took ${now - asked} ms`]);
+
+        if (now - this.shownAt >= this.showEveryMs) {
+          const watched = await engine.show(now);
+          await scheduler.wait(0);
+          this.shownAt = now;
+          // The screen gets a share of the time: one that is expensive to send is sent less often
+          this.showEveryMs = watched ? Math.max(FRAME_MS, (Date.now() - now) / SCREEN_SHARE) : UNWATCHED_MS;
+        }
       }
     } catch (error) {
       // Whoever stopped or replaced the engine meanwhile has taken care of the rest

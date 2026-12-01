@@ -351,11 +351,14 @@ async function publishAndClone(
   // Let the system settle: what it still loads now, every machine would load again
   await sleep(20_000);
   const publishedAt = Date.now();
-  const published = await fetch(api(id, "publish"), {
-    method: "POST",
-    headers: { Authorization: `Bearer ${process.env.DO86_ADMIN_TOKEN ?? ""}` },
-  });
-  const answer: object | null = await published.json();
+  const publish = () => fetch(api(id, "publish"), { method: "POST", headers: { Authorization: `Bearer ${process.env.DO86_ADMIN_TOKEN ?? ""}` } });
+  let published = await publish();
+  // A machine that loads new JIT modules at this moment is back in a few seconds
+  for (let attempt = 0; !published.ok && attempt < 2; attempt++) {
+    await sleep(5000);
+    published = await publish();
+  }
+  const answer: object | null = await published.json().catch(() => null);
   const field = (name: string) => (answer && name in answer ? String(Reflect.get(answer, name)) : "");
   const size = `${field("blocks")} blocks, ${(Number(field("bytes")) / 1048576).toFixed(0)} MB in ${field("parts")} parts`;
   const detail = published.ok ? `${size}, ${Date.now() - publishedAt} ms` : `${published.status} ${field("error")}`;
