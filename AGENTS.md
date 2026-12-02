@@ -346,6 +346,15 @@ Do not assume platform behaviour. These were measured; measure again before you 
   with it. Loading the engine anew neither helped nor hurt as long as it got the same kind of
   modules: six rounds of the same use took 235 s with it and 241 s without (three machines
   each).
+- **A smaller pool for more modules buys little.** Lubuntu opening a terminal twice under Node,
+  with the modules that fit it best: pool 64 MiB and 4 MiB of modules, 27.5 % of the
+  instructions interpreted and 18 300 RAM pages loaded; 48 and 5.5 MiB, 22.3 % and 23 700;
+  32 and 7.5 MiB, 18.1 % and 31 800, with seven times the evictions, which are rows written.
+  By the costs of the platform that is 14.6 s, 13.5 s and 13.3 s. Of the 14.6 s, 9.5 are the
+  interpreter.
+- **The bookkeeping of the interpreter is not where its time goes.** It does four hash
+  operations for every basic block (`jit_increase_hotness_and_maybe_compile`); an emulator
+  without any of it interpreted about 5 % faster.
 - **What was tried against the size of modules and dropped**: generated code that calls the
   emulator for every memory access instead of looking the address up first. Modules were
   28 % smaller and a terminal took 7 s instead of 5.5 under Node
