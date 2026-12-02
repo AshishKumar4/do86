@@ -341,6 +341,34 @@ Do not assume platform behaviour. These were measured; measure again before you 
 - **A disk that the host stores** (`Disk`) has to return an array from `get_state`: the emulator's
   serializer reads its length.
 
+## What a restore has to bring back (2026-12-02)
+
+A machine is restored often: from a snapshot when it is created, from its own checkpoint when
+its engine is loaded anew. The engine that restores is a new one, and what the emulator or the
+engine decided when the guest booted is not decided again. Three bugs were of this kind, and
+the test did not see them because it only looked at the screen:
+
+- **The address of the network card.** The emulator gives a new card a random address, and the
+  guest reads it when it boots. A restored card kept the new address of the new engine and
+  dropped every frame for the address that the guest uses: the network was dead after any
+  restore, unless the guest set the card up again. Linux does when it asks for a lease, which
+  is why `e2e.ts` passed. `preserve_mac_from_state_image` makes the card keep the address that
+  it was saved with. Snapshots from before 2026-12-02 hold wrong addresses and were published
+  again from cold boots (`e2e.ts --cold --publish`).
+- **The pointing device.** A guest with a driver for the VMware device (Lubuntu, Slax, antiX,
+  SerenityOS, ToaruOS, Redox) takes positions, not movement. The emulator says so on its bus
+  when the guest switches the device, and again when the state is restored: a listener has to
+  be there before `restore_state`. The page then sends positions and does not capture the
+  mouse. The driver reads the position when the PS/2 mouse interrupts, so a position has to
+  raise that interrupt (`PS2.mouse_notify` in Stratum).
+- **The screen.** A frame carries a bounded part of a change (`FRAME_PIXELS_MAX`), which is
+  right for a machine that runs. The first picture of a machine goes out whole
+  (`Display.capture(true)`): a machine that copies its snapshot gets few turns, and its
+  screen grew band by band for seconds.
+
+`e2e.ts` now moves the pointer of every graphical system and looks whether the screen follows,
+and fetches a page on Linux after a restore without asking for a lease again.
+
 ## Known issues (2026-12-01)
 
 - 19 of 25 catalog systems boot within seven minutes (table in README.md). Not FreeBSD, ToaruOS,
