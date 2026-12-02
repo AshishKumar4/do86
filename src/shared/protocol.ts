@@ -48,6 +48,8 @@ const ZERO_STATS = {
   ramEvictedCodePages: 0,
   /** The size of the memory of the emulator. */
   wasmBytes: 0,
+  /** The size of the loaded JIT modules that have run. */
+  jitRanBytes: 0,
 };
 
 export type Stats = typeof ZERO_STATS;

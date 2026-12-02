@@ -156,6 +156,7 @@ function showStats(stats: Stats): void {
         ["Uptime", `${Math.round(stats.uptimeSeconds)} s`],
         ["Engine generation", String(stats.generation)],
         ["JIT modules", `${stats.jitModulesLoaded} (${(stats.jitModuleBytes / 1048576).toFixed(1)} MB)`],
+        ["JIT modules run", megabytes(stats.jitRanBytes)],
         ["JIT hits", String(stats.jitHits)],
         ["JIT misses", String(stats.jitMisses)],
       ],

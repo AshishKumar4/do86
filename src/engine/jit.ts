@@ -44,9 +44,15 @@ export class Jit implements JitModules {
   readonly moduleBytes = bytes;
   hits = 0;
   misses = 0;
+  /**
+   * The size of the modules that have run since the engine was loaded. A module costs memory
+   * when it has run: the platform compiles it then, and keeps what it compiled.
+   */
+  ranBytes = 0;
 
   private readonly known = new Map<number, Map<number, Uint16Array>>();
   private readonly used = new Set<string>();
+  private readonly ran = new Set<string>();
   /** Hashes of the modules in `pending`. */
   private readonly pendingHashes = new Set<string>();
   /** By hash, for the modules that were not found: instructions interpreted since the last report, and in all. */
@@ -71,11 +77,15 @@ export class Jit implements JitModules {
     interpreted: number,
   ): WebAssembly.Module | undefined {
     const hash = createHash("sha256").update(code).digest("hex");
-    const module = modules.get(hash);
-    if (module) {
+    const found = modules.get(hash);
+    if (found) {
       this.hits++;
       this.used.add(hash);
-      return module;
+      if (!this.ran.has(hash)) {
+        this.ran.add(hash);
+        this.ranBytes += found.bytes;
+      }
+      return found.module;
     }
 
     this.misses++;

@@ -29,11 +29,11 @@ declare module "*/v86.wasm" {
 }
 
 declare module "*/jit-modules.js" {
-  /** Modules of the JIT from earlier runs, by the SHA-256 of their bytes in hex. */
-  export const modules: ReadonlyMap<string, WebAssembly.Module>;
+  /** Modules of the JIT from earlier runs, by the SHA-256 of their bytes in hex, each with its size as WebAssembly. */
+  export const modules: ReadonlyMap<string, { module: WebAssembly.Module; bytes: number }>;
   /** The entry points that each of them was generated from: key of the unit, page offsets. */
   export const entryPoints: ReadonlyArray<readonly [keyLow: number, keyHigh: number, offsets: readonly number[]]>;
-  /** The size of all of them as WebAssembly. Compiled they take several times as much memory. */
+  /** The size of all of them as WebAssembly. One that has run takes several times its size in memory. */
   export const bytes: number;
 }
 

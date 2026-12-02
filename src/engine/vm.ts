@@ -811,6 +811,7 @@ export class Machine {
       jitHits: this.jit.hits,
       jitMisses: this.jit.misses,
       jitModuleBytes: this.jit.moduleBytes,
+      jitRanBytes: this.jit.ranBytes,
       ramPoolBlocks: ram.pool_pages / PAGES_PER_BLOCK,
       ramFreeBlocks: ram.free_pages / PAGES_PER_BLOCK,
       ramLoads: ram.loads,

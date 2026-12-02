@@ -17,12 +17,17 @@ import type { MachineSpec } from "../shared/catalog";
 /** A pack keeps this much: the modules that are worth most for their size. */
 const MAX_PACK_BYTES = 8 * 1024 * 1024;
 /**
- * An engine loads this much of it. Compiled modules stay in its memory and take several times
- * their size there. Measured on staging on 2026-12-01 with Slax desktops from a snapshot, ten
- * minutes each: with 8 MiB, three of five ended as `exceededMemory`; with 4, 3 and 2 MiB, none
- * of four, four and three.
+ * An engine loads this much of it: all of it. A module that is loaded costs almost nothing
+ * until it runs (the platform compiles it then), and one that has run stays in memory at
+ * several times its size. Measured on 2026-12-02: an engine with 8 MiB loaded and none of it
+ * run held as much more memory as one without modules, 130 to 140 MB. Four desktops in use for
+ * 15 minutes, two machines each: with 8 MiB loaded they ran 3.7 to 6.7 MiB of it and none
+ * ended as `exceededMemory`; they interpreted 8 to 30 % of their instructions, against 12 to
+ * 40 % with 4 MiB, and ReactOS loaded its engine once, not three times. On 2026-12-01, with
+ * snapshots that were copied whole before a machine started, three of five Slax desktops with
+ * 8 MiB had ended as `exceededMemory` within ten minutes.
  */
-const LOADED_BYTES = 4 * 1024 * 1024;
+const LOADED_BYTES = MAX_PACK_BYTES;
 /**
  * A machine that boots gets this much of the code of a boot. In the packs of four systems, the
  * megabyte that was worth most held 72 to 100 % of the interpreted work (2026-12-01).
@@ -327,7 +332,7 @@ export function packModules(pack: Pack, phase: Phase): Record<string, WorkerLoad
   units.forEach((unit, i) => {
     modules[`jit/${unit.hash}.wasm`] = { wasm: unit.code };
     imports.push(`import m${i} from "./jit/${unit.hash}.wasm";`);
-    entries.push(`["${unit.hash}", m${i}]`);
+    entries.push(`["${unit.hash}", { module: m${i}, bytes: ${unit.length} }]`);
   });
 
   const entryPoints = units.map((unit) => [unit.keyLow, unit.keyHigh, unit.entryPoints]);
