@@ -47,6 +47,8 @@ const ZERO_STATS = {
   ramEvictedCodePages: 0,
   /** The size of the memory of the emulator. */
   wasmBytes: 0,
+  /** The size of the loaded JIT modules that have run. */
+  jitRanBytes: 0,
 };
 
 export type Stats = typeof ZERO_STATS;
@@ -59,6 +61,7 @@ const STATS_BYTES = STAT_FIELDS.length * 8;
 export function statsFrom(values: Partial<Stats>): Stats {
   return { ...ZERO_STATS, ...values };
 }
+export type Stats = typeof ZERO_STATS;
 
 export const MACHINE_STATES = ["starting", "restoring", "running", "saving", "optimizing", "stopped", "failed"] as const;
 export type MachineState = (typeof MACHINE_STATES)[number];

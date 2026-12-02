@@ -1,39 +1,18 @@
-// The default environment is staging. Production is `wrangler deploy --env production`.
-// Bindings are not inherited by environments, so production repeats them.
 {
-  "name": "do86-staging",
+  "name": "do86",
   "main": "src/worker/index.ts",
   "compatibility_date": "2026-11-01",
-  "routes": [
-    { "pattern": "staging.do86.dev", "custom_domain": true },
-    { "pattern": "do86-staging.ashishkumarsingh.com", "custom_domain": true }
-  ],
+  "routes": [{ "pattern": "do86.dev", "custom_domain": true }],
   "assets": { "directory": "dist/client", "binding": "ASSETS", "run_worker_first": ["/api/*", "/m/*"] },
   "durable_objects": { "bindings": [{ "name": "MACHINES", "class_name": "MachineDO" }] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MachineDO"] }],
+  // The first version had the class LinuxVM. Its objects are deleted
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["LinuxVM"] },
+    { "tag": "v2", "new_sqlite_classes": ["MachineDO"], "deleted_classes": ["LinuxVM"] }
+  ],
   "worker_loaders": [{ "binding": "LOADER" }],
   "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "do86-assets" }],
   "limits": { "cpu_ms": 300000, "subrequests": 10000000 },
   "observability": { "enabled": true },
-  "version_metadata": { "binding": "VERSION" },
-
-  "env": {
-    "production": {
-      "name": "do86",
-      // The second name is where production was before it moved
-      "routes": [
-        { "pattern": "do86.dev", "custom_domain": true },
-        { "pattern": "do86.ashishkumarsingh.com", "custom_domain": true }
-      ],
-      "durable_objects": { "bindings": [{ "name": "MACHINES", "class_name": "MachineDO" }] },
-      // v1 is the class of the first version of do86. v2 deletes it with everything it stored.
-      "migrations": [
-        { "tag": "v1", "new_sqlite_classes": ["LinuxVM"] },
-        { "tag": "v2", "new_sqlite_classes": ["MachineDO"], "deleted_classes": ["LinuxVM"] }
-      ],
-      "worker_loaders": [{ "binding": "LOADER" }],
-      "version_metadata": { "binding": "VERSION" },
-      "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "do86-assets" }]
-    }
-  }
+  "version_metadata": { "binding": "VERSION" }
 }

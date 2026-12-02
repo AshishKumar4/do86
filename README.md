@@ -73,7 +73,7 @@ waits for it.
 The catalog is in [`src/shared/catalog.ts`](src/shared/catalog.ts). You can also boot your own
 image from a URL.
 
-This is what `scripts/e2e.ts --cold` saw on my staging deployment on 2026-12-01: every system
+This is what `scripts/e2e.ts --cold` saw on 2026-12-01: every system
 booted from its images, without its snapshot, eight at a time. The numbers are from the second
 to the fourth boot of each system. The first boot of an image that nobody has booted before runs
 interpreted and takes longer (Linux 6.8: 29 s, FreeBSD: 310 s); it leaves its compiled code for
@@ -137,7 +137,7 @@ You need a Cloudflare account with Workers Paid, R2 and the Worker Loader, and [
 ```sh
 bun install
 bun scripts/images.ts        # puts the images of the catalog into the R2 bucket
-bun run deploy:staging       # builds and deploys the default environment of wrangler.jsonc
+bun run deploy               # builds and deploys the Worker of wrangler.jsonc
 bun scripts/e2e.ts <host>    # boots every system on the deployment and checks what it does
 ```
 

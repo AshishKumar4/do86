@@ -3,12 +3,10 @@
 Full x86 PCs emulated by **Stratum** (our v86 fork), one Durable Object per machine. A browser
 connects over a WebSocket, gets the screen as tile updates and sends keyboard and mouse input.
 
-- **Staging**: https://staging.do86.dev, also https://do86-staging.ashishkumarsingh.com (worker
-  `do86-staging`, the default wrangler environment)
-- **Production**: https://do86.dev, also https://do86.ashishkumarsingh.com (worker `do86`,
-  `--env production`)
-- Both use the bucket `do86-assets`: images, JIT packs and snapshots are shared, so a snapshot
-  that staging publishes serves production as long as both write snapshots in the same format.
+- **The one deployment**: https://do86.dev (worker `do86`, `wrangler.jsonc`). A staging worker
+  and the address do86.ashishkumarsingh.com existed until 2026-12-02: the notes below that say
+  "measured on staging" are from it.
+- The bucket `do86-assets` holds the images, the JIT packs and the snapshots.
 - **do86 repo**: GitHub `AshishKumar4/do86`
 - **stratum repo**: GitHub `AshishKumar4/stratum`, cloned next to do86 (`../stratum`)
 
@@ -382,9 +380,9 @@ Do not assume platform behaviour. These were measured; measure again before you 
 ```sh
 bun install
 bun run typecheck
-bun run deploy:staging                      # build + wrangler deploy (staging)
-bun scripts/e2e.ts staging.do86.dev [--os a,b] [--seconds N] [--only boot]
-bun scripts/e2e.ts staging.do86.dev --cold --only boot       # from the images, not from snapshots
+bun run deploy                              # build + wrangler deploy
+bun scripts/e2e.ts do86.dev [--os a,b] [--seconds N] [--only boot]
+bun scripts/e2e.ts do86.dev --cold --only boot               # from the images, not from snapshots
 DO86_ADMIN_TOKEN=... bun scripts/e2e.ts <host> --only boot --publish   # snapshots for what boots
 bun scripts/shots.ts                        # last e2e screens and boot times → the landing page
 bun scripts/images.ts                       # catalog images → R2 bucket do86-assets, images/
@@ -405,8 +403,7 @@ cd ../do86 && bun scripts/vendor.ts
 ## Rules
 
 1. **Never edit `vendor/stratum/libv86.mjs` or `v86.wasm`.** Change Stratum, rebuild, vendor.
-2. **No local runtime.** Develop and test on production (https://do86.dev): the owner asked for
-   that on 2026-12-02, and staging is not used. `scripts/e2e.ts` is the test; it writes the last
+2. **No local runtime.** Develop and test on https://do86.dev: there is no other deployment. `scripts/e2e.ts` is the test; it writes the last
    screen of every machine to `.scratch/e2e`. Look at the screens. For profiles there is a lab
    on this machine that runs the engine under Node with SQLite, a downloaded snapshot and a
    pack, without compilation at run time (`.scratch/lab/main.ts`, not in the repository):
@@ -415,6 +412,6 @@ cd ../do86 && bun scripts/vendor.ts
 4. **Test KolibriOS, Linux and AqeousOS after any change.** They use different paths: floppy and
    graphics; kernel, serial and network; multiboot, SATA, several cpus and paged memory. AqeousOS
    does not boot yet.
-5. **Production**: `--env production` deletes the Durable Object class of the first version with
-   all its data (migration `v2`). A deploy resets running machines to their last save.
+5. **A deploy resets running machines to their last save.** New objects are reset for about
+   300 s after it, so wait before a test.
 6. Scratch files go to `.scratch` (ignored). `/tmp` is RAM on this machine.
