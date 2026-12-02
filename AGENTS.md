@@ -67,7 +67,12 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
   8 MiB: a pack held what the last two or three machines had done. When Lubuntu opened a
   terminal, what its engine had loaded covered 9 % of the work that it interpreted; the best
   8 MiB for it cover 89 %, and with those the terminal was there after 16 to 18 s, not after
-  27 to 54 (three machines each). A pack is keyed by
+  27 to 54 (three machines each). A module holds the hot
+  entry points of its page, not every one that was seen (Stratum `HOT_ENTRY_SHARE`): it is
+  about 40 % smaller, twice as many fit an engine, and a page of which the engine has a module
+  is generated from exactly that module's entry points, so the module is found whatever this
+  run has seen (267 of 272 loaded modules against a store from another session; 216 of 274
+  before). A pack is keyed by
   the media of the machine, not by the build of the emulator: a module is used only where the
   JIT generates the same bytes again. Stratum keeps that true from build to build: everything
   that generated code refers to has a fixed address (`global_pointers.rs`). Until 2026-12-01
@@ -238,6 +243,10 @@ Do not assume platform behaviour. These were measured; measure again before you 
   after 10 s is read again. The engine warns of any wait for a
   part or for the storage of 5 s or more (`SLOW_MS` in `store.ts`), and a warning of the
   engine is kept with the machine.
+- **A wait for the storage can take half a minute.** Two of four Lubuntu machines that copied
+  their snapshot on 2026-12-02 waited 35 s and 37 s in one `storage.sync()` of 32 MiB, which
+  takes 40 to 400 ms otherwise; they answered after 47 s, the others after 10 to 17. The
+  engine notes such a wait ("the storage took …"). Not explained, and nothing here avoids it.
 - **New code runs interpreted until the engine is loaded again.** A cold boot of a desktop Linux
   executes new code all the time and runs at 30 to 70 million instructions per second. A machine
   from a snapshot starts with the JIT modules of the boot before it.
