@@ -381,15 +381,17 @@ function showsBooted(viewer: Viewer, expected: Booted): boolean {
  */
 async function pointerMoves(viewer: Viewer): Promise<boolean> {
   const SPOT = 0.06;
+  // A desktop that has just been restored draws its pointer seconds after the mouse moved
+  const POINTER_SETTLE_MS = 3000;
+  const POINTER_SECONDS = 8;
   for (let attempt = 0; attempt < 3; attempt++) {
     if (viewer.absolutePointer) {
       const at = (x: number, y: number) => viewer.send({ type: "mousePosition", x: Math.round(x * 0xffff), y: Math.round(y * 0xffff) });
       at(0.3, 0.3);
-      await sleep(1500);
+      await sleep(POINTER_SETTLE_MS);
       const before = viewer.picture();
       at(0.6, 0.6);
-      await sleep(2500);
-      if (viewer.changedIn(before, 0.6 - SPOT, 0.6 - SPOT, 0.6 + SPOT, 0.6 + SPOT)) return true;
+      if (await viewer.until(() => viewer.changedIn(before, 0.6 - SPOT, 0.6 - SPOT, 0.6 + SPOT, 0.6 + SPOT), POINTER_SECONDS)) return true;
     } else {
       const by = async (dx: number, dy: number, times: number) => {
         for (let i = 0; i < times; i++) {
@@ -398,11 +400,10 @@ async function pointerMoves(viewer: Viewer): Promise<boolean> {
         }
       };
       await by(-40, -40, 60);
-      await sleep(1500);
+      await sleep(POINTER_SETTLE_MS);
       const before = viewer.picture();
       await by(6, 6, 40);
-      await sleep(2500);
-      if (viewer.changedIn(before, 0, 0, SPOT, SPOT)) return true;
+      if (await viewer.until(() => viewer.changedIn(before, 0, 0, SPOT, SPOT), POINTER_SECONDS)) return true;
     }
   }
   return false;

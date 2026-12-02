@@ -36,23 +36,37 @@ export interface JitReport {
   }>;
 }
 
+/**
+ * The loaded modules that have run in this isolate may have this size in all. A module costs
+ * memory when it has run: the platform compiles it then, at several times its size, and keeps
+ * that as long as the isolate lives, also when the engine in it is started again. So an engine
+ * can load far more than it may run, and what it runs is what its machine needs. Measured on
+ * 2026-12-02 with desktops in use for 15 minutes: with up to 6.7 MiB that had run, none of
+ * eight engines ended as `exceededMemory`. A module over the limit counts as not found: its
+ * code is interpreted, and the worker loads the engine anew when that has cost enough.
+ */
+const RAN_BYTES_MAX = 8 * 1024 * 1024;
+/** The hashes of the loaded modules that have run in this isolate, and their size. */
+const ran = new Set<string>();
+let ranBytes = 0;
+
 /** New modules are kept up to this size until the worker takes them. */
 const MAX_PENDING_BYTES = 4 * 1024 * 1024;
 
 export class Jit implements JitModules {
   readonly modulesLoaded = modules.size;
   readonly moduleBytes = bytes;
+  /** The size of the loaded modules that have run in this isolate. */
+  get ranBytes(): number {
+    return ranBytes;
+  }
   hits = 0;
   misses = 0;
-  /**
-   * The size of the modules that have run since the engine was loaded. A module costs memory
-   * when it has run: the platform compiles it then, and keeps what it compiled.
-   */
-  ranBytes = 0;
+  /** How many times a loaded module was not run because of RAN_BYTES_MAX. */
+  overLimit = 0;
 
   private readonly known = new Map<number, Map<number, Uint16Array>>();
   private readonly used = new Set<string>();
-  private readonly ran = new Set<string>();
   /** Hashes of the modules in `pending`. */
   private readonly pendingHashes = new Set<string>();
   /** By hash, for the modules that were not found: instructions interpreted since the last report, and in all. */
@@ -78,23 +92,24 @@ export class Jit implements JitModules {
   ): WebAssembly.Module | undefined {
     const hash = createHash("sha256").update(code).digest("hex");
     const found = modules.get(hash);
-    if (found) {
+    if (found && (ran.has(hash) || ranBytes + found.bytes <= RAN_BYTES_MAX)) {
       this.hits++;
       this.used.add(hash);
-      if (!this.ran.has(hash)) {
-        this.ran.add(hash);
-        this.ranBytes += found.bytes;
+      if (!ran.has(hash)) {
+        ran.add(hash);
+        ranBytes += found.bytes;
       }
       return found.module;
     }
 
     this.misses++;
+    if (found) this.overLimit++;
     // The page is generated again each time it has been interpreted for long enough
     this.interpreted.set(hash, (this.interpreted.get(hash) ?? 0) + interpreted);
     this.interpretedInAll.set(hash, (this.interpretedInAll.get(hash) ?? 0) + interpreted);
     // The module goes to the worker with every report in which it was missed: the pack may
     // have dropped it since
-    if (!this.pendingHashes.has(hash) && this.pendingBytes + code.length <= MAX_PENDING_BYTES) {
+    if (!found && !this.pendingHashes.has(hash) && this.pendingBytes + code.length <= MAX_PENDING_BYTES) {
       this.pendingHashes.add(hash);
       this.pending.push({ hash, keyLow, keyHigh, entryPoints: Array.from(entryPoints), code: code.slice() });
       this.pendingBytes += code.length;

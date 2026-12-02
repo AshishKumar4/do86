@@ -14,8 +14,12 @@ import { retried } from "../shared/retry";
 import { readUnchanging, type Reader } from "./unchanging";
 import type { MachineSpec } from "../shared/catalog";
 
-/** A pack keeps this much: the modules that are worth most for their size. */
-const MAX_PACK_BYTES = 8 * 1024 * 1024;
+/**
+ * A pack keeps this much: the modules that are worth most for their size. An engine took 48 MiB
+ * of modules and not 64 (2026-12-02), and what it loads costs it almost nothing: what it may
+ * run is bounded in the engine (RAN_BYTES_MAX in engine/jit.ts).
+ */
+const MAX_PACK_BYTES = 24 * 1024 * 1024;
 /**
  * An engine loads this much of it: all of it. A module that is loaded costs almost nothing
  * until it runs (the platform compiles it then), and one that has run stays in memory at
@@ -28,6 +32,17 @@ const MAX_PACK_BYTES = 8 * 1024 * 1024;
  * 8 MiB had ended as `exceededMemory` within ten minutes.
  */
 const LOADED_BYTES = MAX_PACK_BYTES;
+
+/**
+ * The objects of all machines share one isolate and its 128 MB. A pack is up to MAX_PACK_BYTES
+ * and an update holds two of them: whoever needs a pack in memory takes its turn here.
+ */
+let turn: Promise<unknown> = Promise.resolve();
+export function withPackInMemory<T>(work: () => Promise<T>): Promise<T> {
+  const done = turn.then(work, work);
+  turn = done.catch(() => {});
+  return done;
+}
 /**
  * A machine that boots gets this much of the code of a boot. In the packs of four systems, the
  * megabyte that was worth most held 72 to 100 % of the interpreted work (2026-12-01).
@@ -244,7 +259,11 @@ function retained<Unit extends IndexEntry>(units: Unit[]): Unit[] {
  * limit. That is a new version, the newest; a version itself never changes. Returns it. Other
  * machines update the same pack: an update that loses against one is made again.
  */
-export async function updatePack(bucket: R2Bucket, key: string, report: JitReport, phase: Phase, reader: Reader): Promise<PackVersion> {
+export function updatePack(bucket: R2Bucket, key: string, report: JitReport, phase: Phase, reader: Reader): Promise<PackVersion> {
+  return withPackInMemory(() => updated(bucket, key, report, phase, reader));
+}
+
+async function updated(bucket: R2Bucket, key: string, report: JitReport, phase: Phase, reader: Reader): Promise<PackVersion> {
   const hashed = await Promise.all(report.units.map(async (unit) => ({ unit, hash: await sha256(unit.code) })));
   const used = new Set(report.used);
   // By the hash that the engine computed. It decides what a module is worth, never what it is

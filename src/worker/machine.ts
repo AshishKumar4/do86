@@ -13,7 +13,7 @@ import type { Engine, Report, SnapshotManifest } from "../engine";
 import type { MachineSpec } from "../shared/catalog";
 import type { Env } from "./env";
 import { readSnapshotManifest } from "./images";
-import { NO_PACK, newestVersion, packKey, packModules, readPack, updatePack, type Phase } from "./jit-pack";
+import { NO_PACK, newestVersion, packKey, packModules, readPack, updatePack, withPackInMemory, type Phase } from "./jit-pack";
 import type { Reader } from "./unchanging";
 
 const ENGINE = "engine";
@@ -373,7 +373,7 @@ export class MachineDO extends DurableObject<Env> {
       const reloadAfter = reloadAfterUnavailable(stored.generation);
       // The machine runs as well without the modules that are lost here
       await this.collectJit(stored).catch((error: Error) => console.error(`Collecting JIT modules failed: ${error.message}`));
-      if (unavailable >= reloadAfter && (await this.gains())) {
+      if (unavailable >= reloadAfter && ((stats?.jitOverLimit ?? 0) > 0 || (await this.gains()))) {
         this.reloadWantedSince = now;
       } else {
         // Half way, the modules are in the pack for the case that the platform restarts this
@@ -455,9 +455,12 @@ export class MachineDO extends DurableObject<Env> {
         phase = next;
       }
     }
-    return this.env.LOADER.get(`${engineId}-${version}-${phase}-${this.ctx.id.toString()}`, async () => {
-      // Read when the loader asks, not kept: a pack is megabytes, and the objects of all
-      // machines share the memory of one isolate
+    // A generation is an isolate of its own: what an engine has compiled stays in its isolate,
+    // and one that is loaded anew because it may not run more (RAN_BYTES_MAX) needs another
+    const { generation } = this.machine;
+    const id = `${engineId}-${version}-${phase}-${generation}-${this.ctx.id.toString()}`;
+    // Read when the loader asks, not kept: a pack is megabytes (see withPackInMemory)
+    const code = async () => {
       const pack = await readPack(this.env.BUCKET, key, version, this.reader);
       if (!pack) {
         this.keepPack(undefined);
@@ -479,7 +482,8 @@ export class MachineDO extends DurableObject<Env> {
         env: { IMAGES: this.ctx.exports.Images({ props: { snapshotFormat, machine: this.ctx.id.name ?? "" } }) },
         tails: [this.ctx.exports.EngineLog({ props: { machine: this.ctx.id.name ?? "" } })],
       };
-    });
+    };
+    return this.env.LOADER.get(id, () => withPackInMemory(code));
   }
 
   /**

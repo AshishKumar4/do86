@@ -52,13 +52,15 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
   could not run (`RELOAD_AFTER_UNAVAILABLE`, Stratum `get_unavailable_work`), and the newest
   version would give it other modules than it has (`PackVersion.selection`). A pack has
   versions that do not change, one per update, and a pointer to the newest. The bucket keeps a
-  version for a day after another became the newest. An engine holds few modules (see Platform
-  facts), so a pack ranks them: Stratum says how many instructions were interpreted in a page
+  version for a day after another became the newest. A pack keeps 24 MiB (`MAX_PACK_BYTES`) and
+  ranks its modules for that: Stratum says how many instructions were interpreted in a page
   before its module was generated, the pack adds that to the module's `work`, and halves the
   work of a module that a machine neither ran nor missed since its last report. The modules
-  with the most work per byte are loaded. A machine in its first 15 minutes of guest time gets
-  2 of its 4 MiB from a second ranking, `boot`, that does not fade (`Phase`): a boot runs the
-  same code every time and runs it once, so the first ranking forgets it. A pack is keyed by
+  with the most work per byte stay; a second ranking, `boot`, does not fade: a boot runs the
+  same code every time and runs it once. An engine loads the whole pack, and may run 8 MiB of
+  it (`RAN_BYTES_MAX` in `src/engine/jit.ts`): a loaded module costs memory only when it has
+  run (see Platform facts), so each machine runs the modules that it needs, and one that
+  needs more than the limit is loaded anew, in a new isolate, when that pays. A pack is keyed by
   the media of the machine, not by the build of the emulator: a module is used only where the
   JIT generates the same bytes again. Stratum keeps that true from build to build: everything
   that generated code refers to has a fixed address (`global_pointers.rs`). Until 2026-12-01
@@ -257,10 +259,18 @@ Do not assume platform behaviour. These were measured; measure again before you 
   - Compiled JIT modules are the other large part. With 8 MiB of them loaded, three of five Slax
     desktops from a snapshot ended as `exceededMemory` within ten minutes, up to six times each.
     With 4, 3 and 2 MiB none of four, four and three did; nor a Lubuntu and a SerenityOS with
-    4 MiB, nor three antiX with 8. An engine loads the 4 MiB that ran last (`LOADED_BYTES` in
-    `src/worker/jit-pack.ts`); the page shows the size under Stats.
-  A larger pool needs fewer modules, and the reverse. Both were chosen by these failures, not
-  by a budget.
+    4 MiB, nor three antiX with 8.
+  - Measured again on 2026-12-02, with snapshots that are copied behind the machine: a module
+    that is loaded and never runs is free. An engine with 8 MiB of unused modules held as much
+    more memory as one without, 130 to 140 MB (a FreeDOS that touches little of its pool). The
+    platform compiles a module when it first runs and keeps that. Four desktops in use for 15
+    minutes with 8 MiB loaded ran 3.7 to 6.7 MiB of it; none of eight ended as
+    `exceededMemory`. So the bound is on what has run (`RAN_BYTES_MAX`), not on what is
+    loaded; the page shows both under Stats. While a snapshot is copied, an engine has 30 to
+    40 MB to spare, not 130.
+  - The loader took an engine with 48 MiB of modules (2000 of them) and not one with 64: the
+    machine then starts without modules ("the engine did not load with its JIT modules").
+  A larger pool leaves less for modules that run, and the reverse.
 - **Another facet is not a faster place for RAM than SQLite.** An engine reaches a sibling facet
   only through the object that owns both: 7 ms per 64 KiB extent, 1.5 ms when many are asked for at
   once. A SQLite read of an extent in the engine takes 0.05 to 0.3 ms and is synchronous; a write
@@ -301,8 +311,17 @@ Do not assume platform behaviour. These were measured; measure again before you 
   instructions per second under Node 25.
 - **A desktop needs more compiled code than an engine holds.** When Lubuntu opened a terminal, it
   interpreted 270 million instructions in 403 pages that had no module loaded; the 104 largest
-  of those modules are 4 MiB and cover 37 %. An engine loads 4 MiB. What such a guest does
-  depends on the interpreter.
+  of those modules are 4 MiB and cover 37 %. With 4 MiB loaded, desktops in use interpreted 12
+  to 40 % of their instructions, with 8 MiB 8 to 30 % (2026-12-02). An interpreted instruction
+  takes about twenty times as long, so most of the time of such a guest is still the
+  interpreter's.
+- **Other modules are another isolate, and the platform moves it once.** Every engine that is
+  loaded with other code is a new isolate, and one that computes hard is moved to a process of
+  its own some seconds later, which resets the object (see below). Loading the same code
+  again is not: sixteen engines that were loaded anew with the same modules were not moved,
+  and cold boots of ReactOS, Haiku, SliTaz and the Linux desktops, which load new modules three
+  to nine times, were reset as often (2026-12-02). So new modules cost two seconds and a reset:
+  a machine should get what it needs when it starts, and seldom after.
 - **Bindings for the facet**: `ctx.exports.X({ props })`, not `ctx.exports.X`.
 - **Engine logs** reach the Worker log only through the `tails` entrypoint (`EngineLog`), and
   only when an invocation of the engine ends. `wrangler tail` drops events under load, so failed
