@@ -96,7 +96,15 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
     not wait in the middle of its work. A disk waits for the blocks that it reads or writes
     (`Disk`). Interrupts that devices raise meanwhile are delivered by the main loop, not
     inside the call of the device.
-  - A snapshot without `startParts` is copied whole before the machine starts.
+  - The copy checks the index against the manifest and every part against the index. A
+    snapshot whose index or first parts cannot be read or are damaged is not used: the machine
+    boots (`SnapshotCopy.prepared`). One that fails later fails the machine, which boots when
+    it is started again (`REJECTED_SNAPSHOT`). A manifest without `startParts` is of a snapshot
+    that had to be copied whole and is not used.
+  - A block is pending until its part is written, whatever the store has: a disk keeps blocks
+    of the image next to the ones that it reads, and the guest wrote the one that the snapshot
+    brings. A save waits for the run of the cpu that is in progress (`Machine.executing`): a
+    run can wait in the middle of an instruction.
 - **What survives a deploy** (`dist/engine/manifest.json`): `id` changes with any engine change
   and is in the Worker Loader key. `snapshotFormat` is Stratum's `STATE_VERSION`, the form of
   guest RAM in the store and a digest of the BIOS files; snapshots are keyed by it. JIT packs are keyed by the media of the

@@ -5,7 +5,6 @@
 // content, a group. That is a sixteenth of the rows of a row per page, to write and to pay for,
 // and no bytes for the pages that the guest never used.
 
-import type { SnapshotCopy } from "./snapshot";
 import { BLOCK_SIZE, Kind, SYNC_BYTES, isZero, type BlockStore } from "./store";
 
 export const PAGE_SIZE = 4096;
@@ -57,20 +56,7 @@ export class RamPages {
   private readonly atHand = new Map<number, Group>();
   private readonly spare: Uint8Array[] = [];
 
-  /** The copy of a snapshot that still fills the store: it may bring a group that the store does not have yet. */
-  filling: SnapshotCopy | null = null;
-
   constructor(private readonly blocks: BlockStore) {}
-
-  /** The store does not know yet what the page holds. */
-  pending(page: number): boolean {
-    return this.filling?.pending(Kind.ram, Math.floor(page / GROUP_PAGES)) ?? false;
-  }
-
-  /** Resolves when the store knows the page. */
-  wait(page: number): Promise<void> {
-    return this.filling?.block(Kind.ram, Math.floor(page / GROUP_PAGES)) ?? Promise.resolve();
-  }
 
   /** Fill `into` with a page. Returns false if the store has nothing for it: it is all zeros. */
   load(page: number, into: Uint8Array): boolean {
@@ -126,10 +112,20 @@ export class RamPages {
    * The pages that may have content. Some of them have none; `load` says so. Reading every row
    * to know it exactly would take longer than the few calls for those pages.
    */
-  *storedPages(): IterableIterator<number> {
-    for (const id of this.blocks.ids(Kind.ram)) {
+  storedPages(): IterableIterator<number> {
+    return RamPages.pagesOf(this.blocks.ids(Kind.ram));
+  }
+
+  /** The pages of groups. */
+  static *pagesOf(groups: Iterable<number>): IterableIterator<number> {
+    for (const id of groups) {
       for (let index = 0; index < GROUP_PAGES; index++) yield id * GROUP_PAGES + index;
     }
+  }
+
+  /** The group of a page: the block of the store that holds it. */
+  static groupOf(page: number): number {
+    return Math.floor(page / GROUP_PAGES);
   }
 
   private group(id: number): Group {

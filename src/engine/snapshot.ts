@@ -24,12 +24,12 @@ export interface SnapshotManifest {
   blocks: number;
   bytes: number;
   /**
-   * A machine can start when this many parts are in its store: they hold the device state, the
-   * video memory and the first megabyte of guest RAM. The rest follows while it runs, and a
-   * part that it needs before is asked for at once: the object after the last part is the
-   * index, which names the blocks of every part. Absent in a snapshot that has neither.
+   * A machine starts when this many parts are in its store: they hold the device state, the
+   * video memory and the first megabyte of guest RAM. The rest follows behind it, and a part
+   * that it needs before is asked for at once: the object after the last part is the index,
+   * which names the blocks of every part.
    */
-  startParts?: number;
+  startParts: number;
 }
 
 /** The snapshots of one build of the emulator in the bucket, implemented by the worker (src/worker/images.ts). */
@@ -173,27 +173,33 @@ export async function exportSnapshot(
 /**
  * The copy of a snapshot into a store that has no checkpoint. A machine starts when the first
  * parts are in (`started`): its screen is there at once. The rest follows in order, and a block
- * that the machine needs before its part has come is asked for at once (`block`). The blocks are written like any
- * others: they count once the machine is saved, and a store that is opened again forgets a copy
- * that did not get that far.
+ * that the machine needs before its part has come is asked for at once (`block`). The blocks are
+ * written like any others: they count once the machine is saved, and a store that is opened
+ * again forgets a copy that did not get that far.
  */
 export class SnapshotCopy {
-  /** The store holds what the machine needs to start: SnapshotManifest.startParts, or everything. */
+  /**
+   * The index is read and the parts that a machine starts from are here, all of them sound.
+   * Rejects if not: nothing has been written then, and the machine can boot without.
+   */
+  readonly prepared: Promise<void>;
+  /** After `begin`: the store holds the parts that a machine starts from. */
   readonly started: Promise<void>;
-  /** The store holds the snapshot. Rejects if the snapshot is not what its manifest says or cannot be read. */
+  /** After `begin`: the store holds the snapshot. Rejects when the copy fails or is stopped. */
   readonly finished: Promise<void>;
   /** `finished` has resolved. */
   done = false;
 
-  /** Each part, from when it is asked for until it is in the store. */
-  private readonly parts = new Map<number, Promise<void>>();
   private readonly fetched = new Map<number, Promise<ArrayBuffer>>();
-  /** The part that brings a block, by `kind * IDS_PER_KIND + id`. Empty for a snapshot without an index. */
+  /** Each part, from when it is written until it is in the store. */
+  private readonly taking = new Map<number, Promise<void>>();
+  private readonly written = new Set<number>();
+  /** The part that brings a block, by `kind * IDS_PER_KIND + id`, and how many blocks each part brings. */
   private readonly partOf = new Map<number, number>();
-  private readonly index: Promise<void>;
-  private cancelled = false;
+  private readonly blocksInPart: number[] = [];
+  /** Why the copy has ended before its time. Nothing is written from then on. */
+  private stopped: Error | null = null;
   private blocksWritten = 0;
-  private written = 0;
   private readonly start = Promise.withResolvers<void>();
   private readonly finish = Promise.withResolvers<void>();
 
@@ -202,17 +208,16 @@ export class SnapshotCopy {
     private readonly bucket: SnapshotBucket,
     private readonly name: string,
     readonly manifest: SnapshotManifest,
-    private readonly progress: (fraction: number) => void,
   ) {
     this.started = this.start.promise;
     this.finished = this.finish.promise;
     // Whoever waits for them hears of a failure; nobody has to
     this.started.catch(() => {});
     this.finished.catch(() => {});
-    // The index and the first parts are on their way while the emulator is set up
-    this.index = manifest.startParts === undefined ? Promise.resolve() : this.readIndex();
-    this.index.catch(() => {});
+    // The first parts are on their way while the index is read and the emulator is set up
     for (let part = 0; part < Math.min(PARTS_AHEAD, manifest.parts); part++) this.fetch(part);
+    this.prepared = this.prepare();
+    this.prepared.catch(() => {});
   }
 
   /** Write the parts into the store, from now on. Before this the store may be rolled back. */
@@ -220,30 +225,30 @@ export class SnapshotCopy {
     void this.run().then(
       () => {
         this.done = true;
-        this.start.resolve();
         this.finish.resolve();
       },
-      (error: Error) => {
-        this.start.reject(error);
-        this.finish.reject(error);
-      },
+      (error: Error) => this.stop(error),
     );
   }
 
-  /** Stop: the machine does not continue from the snapshot. */
+  /** Stop: the machine does not continue from the snapshot, or does not run any more. */
   cancel(): void {
-    this.cancelled = true;
+    this.stop(new Error(`The copy of the snapshot ${this.name} was stopped`));
   }
 
-  /** The copy brings the block and has not yet. Known for a machine that has started. */
+  /**
+   * The copy brings the block and has not yet. A block that the store has all the same is of
+   * the image, kept when something next to it was read: the guest wrote the one to come.
+   */
   pending(kind: number, id: number): boolean {
-    return !this.done && this.partOf.has(kind * IDS_PER_KIND + id) && !this.store.has(kind, id);
+    const part = this.partOf.get(kind * IDS_PER_KIND + id);
+    return part !== undefined && !this.written.has(part);
   }
 
   /** Resolves when a block that is pending is in the store. Its part is asked for now. */
   async block(kind: number, id: number): Promise<void> {
     const part = this.partOf.get(kind * IDS_PER_KIND + id);
-    if (part !== undefined && !this.store.has(kind, id)) await this.taken(part);
+    if (part !== undefined && !this.written.has(part)) await this.taken(part);
   }
 
   /** `block` for the blocks `first` to `last` of a kind. Null if none of them is pending. */
@@ -255,23 +260,59 @@ export class SnapshotCopy {
     return waits.length > 0 ? Promise.all(waits).then(() => {}) : null;
   }
 
-  private async readIndex(): Promise<void> {
+  /** The ids of the blocks of a kind that the snapshot has. Known when `prepared` has resolved. */
+  *ids(kind: number): IterableIterator<number> {
+    for (const key of this.partOf.keys()) {
+      if (Math.floor(key / IDS_PER_KIND) === kind) yield key % IDS_PER_KIND;
+    }
+  }
+
+  private async prepare(): Promise<void> {
     const { manifest, name } = this;
     const index = new Uint8Array(await this.bucket.snapshotPart(name, manifest.revision, manifest.parts));
     let at = 0;
     for (let part = 0; part < manifest.parts; part++) {
+      const before = this.partOf.size;
       for (const { kind, id, end } of blocksOf(index, at)) {
-        this.partOf.set(kind * IDS_PER_KIND + id, part);
+        const key = kind * IDS_PER_KIND + id;
+        // What a machine reads before it runs has to be in the parts that it starts from
+        const forStart = kind === Kind.state || kind === Kind.video || (kind === Kind.ram && id < LOW_RAM_BLOCKS);
+        if (!KINDS.has(kind) || this.partOf.has(key) || (forStart && part >= manifest.startParts)) {
+          throw new Error(`The index of the snapshot ${name} is damaged`);
+        }
+        this.partOf.set(key, part);
         at = end;
       }
+      this.blocksInPart.push(this.partOf.size - before);
     }
+    if (at !== index.length || this.partOf.size !== manifest.blocks || manifest.startParts > manifest.parts) {
+      throw new Error(`The index of the snapshot ${name} is damaged`);
+    }
+    for (let part = 0; part < manifest.startParts; part++) this.blocksIn(part, new Uint8Array(await this.fetch(part)));
+  }
+
+  /**
+   * The blocks of a part. Throws if the part is not what the index says it is: the blocks that
+   * the index names for it, each once.
+   */
+  private blocksIn(part: number, bytes: Uint8Array): Array<{ kind: number; id: number; data: Uint8Array }> {
+    const blocks = [...blocksOf(bytes)];
+    const keys = new Set(blocks.map((block) => block.kind * IDS_PER_KIND + block.id));
+    const sound = blocks.every(
+      ({ kind, id, data }) =>
+        this.partOf.get(kind * IDS_PER_KIND + id) === part && (kind === Kind.ram ? isGroupRow(data) : data.length <= BLOCK_SIZE),
+    );
+    if (!sound || keys.size !== blocks.length || blocks.length !== this.blocksInPart[part]) {
+      throw new Error(`Part ${part} of the snapshot ${this.name} is damaged`);
+    }
+    return blocks;
   }
 
   private fetch(part: number): Promise<ArrayBuffer> {
     let fetched = this.fetched.get(part);
     if (!fetched) {
       fetched = this.bucket.snapshotPart(this.name, this.manifest.revision, part);
-      // A part that fails while another is written fails the copy when its turn comes
+      // A part that cannot be read fails the copy where it is written
       fetched.catch(() => {});
       this.fetched.set(part, fetched);
     }
@@ -280,43 +321,51 @@ export class SnapshotCopy {
 
   /** The part is in the store. It is written once, whoever asks first. */
   private taken(part: number): Promise<void> {
-    let taken = this.parts.get(part);
-    if (!taken) {
-      taken = this.write(part);
-      taken.catch(() => {});
-      this.parts.set(part, taken);
+    let taking = this.taking.get(part);
+    if (!taking) {
+      taking = this.write(part);
+      // A part that fails ends the copy at once: whoever waits for another would wait for nothing
+      taking.catch((error: Error) => this.stop(error));
+      this.taking.set(part, taking);
     }
-    return taken;
+    return taking;
   }
 
-  private async write(index: number): Promise<void> {
+  private async write(part: number): Promise<void> {
     const { name, store } = this;
     const waitedAt = performance.now();
-    const buffer = await this.fetch(index);
-    this.fetched.delete(index);
+    const buffer = await this.fetch(part);
+    this.fetched.delete(part);
     const ms = performance.now() - waitedAt;
-    if (ms >= SLOW_MS) console.warn(`part ${index} of the snapshot ${name} came after ${Math.round(ms)} ms of waiting`);
-    if (this.cancelled) throw new Error(`The copy of the snapshot ${name} was stopped`);
+    if (ms >= SLOW_MS) console.warn(`part ${part} of the snapshot ${name} came after ${Math.round(ms)} ms of waiting`);
 
-    for (const { kind, id, data } of blocksOf(new Uint8Array(buffer))) {
-      const sound = kind === Kind.ram ? isGroupRow(data) : data.length <= BLOCK_SIZE;
-      if (!KINDS.has(kind) || !sound) throw new Error(`A part of the snapshot ${name} is damaged`);
+    for (const { kind, id, data } of this.blocksIn(part, new Uint8Array(buffer))) {
+      // After every wait: whoever stopped the copy may have rolled the store back, or given
+      // it to another machine
+      if (this.stopped) throw this.stopped;
       store.writeCopied(kind, id, data);
       this.blocksWritten++;
       if (store.unsyncedCopiedBytes >= COPY_SYNC_BYTES) await store.sync();
     }
-    this.progress(++this.written / this.manifest.parts);
+    if (this.stopped) throw this.stopped;
+    this.written.add(part);
+  }
+
+  private stop(error: Error): void {
+    if (this.stopped || this.done) return;
+    this.stopped = error;
+    this.start.reject(error);
+    this.finish.reject(error);
   }
 
   private async run(): Promise<void> {
     const { manifest, name, store } = this;
-    await this.index;
+    await this.prepared;
     for (let part = 0; part < manifest.parts; part++) {
       for (let next = part; next < Math.min(part + PARTS_AHEAD, manifest.parts); next++) {
-        if (!this.parts.has(next)) this.fetch(next);
+        if (!this.taking.has(next)) this.fetch(next);
       }
       await this.taken(part);
-
       // The machine starts here. It gets few turns until the copy is done, and nothing that it
       // sends arrives: the platform holds what an object sends until its writes are stored, and
       // the copy writes all the time. Leaving room for turns between the parts gave the guest

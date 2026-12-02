@@ -327,8 +327,10 @@ export class Engine extends DurableObject<Env> {
     this.lastFrameAt = 0;
     this.lastStatsAt = 0;
     this.lastInputAt = this.machine.now();
-    // The screen is a new one
+    // The screen is a new one. Viewers get it now: the first run of a machine that copies its
+    // snapshot may wait for memory
     for (const viewer of this.viewers) viewer.stale = true;
+    this.afterTurn();
   }
 
   /** Save the machine (`poweredOff`: its disks only) and stop it. Returns false if there is none. */

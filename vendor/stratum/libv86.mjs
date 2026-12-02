@@ -659,7 +659,7 @@ DMA.prototype.update_mask = function(channel, value) {
   }
 };
 DMA.prototype.channel_guest_memory = function(need, channel) {
-  need(this.address_get_8bit(channel), 65536);
+  need(this.address_get_8bit(channel), 65536), need(this.channel_pagehi[channel] << 24 | this.channel_page[channel] << 16 | this.channel_addr_init[channel], 65536);
 };
 DMA.prototype.do_read = function(buffer, start, len, channel, fn) {
   var read_count = this.count_get_8bit(channel), addr = this.address_get_8bit(channel);
@@ -5887,11 +5887,14 @@ function AHCIController(cpu, disks) {
     },
     (addr) => this.read32(offset(addr)),
     (addr, value) => this.write32(offset(addr), value),
-    // Commands that are issued read their tables in guest memory, and copy their data
+    // A write to a register of a port can run the commands that wait (a start of the port,
+    // a command that is issued) and can send the guest a FIS (a reset of the link): those
+    // read their tables in guest memory and copy data
     (addr) => {
       let port = offset(addr) >= HBA_PORTS && this.ports[offset(addr) - HBA_PORTS >> 7];
-      if (!(!port || (offset(addr) & HBA_PORT_SIZE - 1 & -4) !== PORT_CI))
-        return (need, value) => port.command_guest_memory(need, value << 8 * (addr & 3));
+      if (!port) return;
+      let issues = (offset(addr) & HBA_PORT_SIZE - 1 & -4) === PORT_CI;
+      return (need, value) => port.command_guest_memory(need, issues ? value << 8 * (addr & 3) : 0);
     }
   ), cpu.devices.pci.register_device(this);
 }
@@ -8951,15 +8954,12 @@ CPU23.prototype.ram_save_low = function(store) {
     this.in_mapped_range(host) || store(page, this.mem8.subarray(host, host + RAM_PAGE_SIZE));
   }
 };
-CPU23.prototype.ram_restore_from_store = function(stored_pages) {
+CPU23.prototype.ram_restore_from_store = function(stored_pages, filling) {
   let bitmap = new Uint8Array(this.wasm_memory.buffer, this.ram_stored_bitmap(), 131072);
   bitmap.fill(0);
   for (let page of stored_pages)
     bitmap[page >> 3] |= 1 << (page & 7);
-  this.ram_restore(), this.jit_clear_all_funcs();
-};
-CPU23.prototype.ram_restore_from_filling_store = function() {
-  new Uint8Array(this.wasm_memory.buffer, this.ram_stored_bitmap(), 131072).fill(255), this.ram_set_filling(!0), this.ram_restore(), this.jit_clear_all_funcs();
+  filling && this.ram_set_filling(!0), this.ram_restore(), this.jit_clear_all_funcs();
 };
 CPU23.prototype.ram_filled = function() {
   this.ram_set_filling(!1);

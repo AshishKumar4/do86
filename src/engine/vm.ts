@@ -111,8 +111,16 @@ export class Machine {
   private readonly clock: Clock;
 
   private resume: (() => Promise<void> | undefined) | null = null;
-  /** The snapshot that the machine continues from, while the store still gets its blocks. */
-  private copy: SnapshotCopy | null = null;
+  /**
+   * The snapshot that the machine continues from, while the store still gets its blocks. What
+   * reads memory or disks asks it for what has not come (see `follow`).
+   */
+  private filling: SnapshotCopy | null = null;
+  /**
+   * The run of the cpu that is in progress. It may wait for memory of the snapshot in the
+   * middle of an instruction: nothing reads the cpu or its memory for a save meanwhile.
+   */
+  private executing: Promise<void> | null = null;
   /** Until when, by the clock of the machine, the guest has nothing to do. */
   private idleUntil = 0;
   private turns = 0;
@@ -176,7 +184,7 @@ export class Machine {
     let saved = store.record<Checkpoint>(CHECKPOINT);
     /**
      * The snapshot that a machine without a checkpoint of its own continues from. It is copied
-     * into the store while the machine starts and runs (see SnapshotCopy).
+     * into the store while the machine starts and after (see SnapshotCopy).
      */
     let copy: SnapshotCopy | null = null;
     if (!saved && !fresh && snapshot !== null) {
@@ -185,31 +193,9 @@ export class Machine {
       const usable = manifest?.spec === specText && manifest.format === RAM_FORMAT;
       if (manifest && usable && manifest.revision !== storage.kv.get<string>(REJECTED_SNAPSHOT)) {
         events.status("starting", `${spec.name}: loading snapshot`);
-        copy = new SnapshotCopy(store, bucket, snapshot, manifest, (fraction) => {
-          if (!parts.machine) events.status("starting", `${spec.name}: loading snapshot, ${Math.round(fraction * 100)}%`);
-        });
-        const { stateBytes, clockMs, format } = manifest;
-        saved = { spec: specText, stateBytes, clockMs, poweredOff: false, format };
+        copy = new SnapshotCopy(store, bucket, snapshot, manifest);
       }
     }
-    /** The copy writes: before that, the emulator reads its disks while it is set up. */
-    let copying = false;
-    /** The machine does not continue from the snapshot after all: nothing of it stays, and it boots when it is started again. */
-    const rejected = (from: SnapshotCopy, error: Error) => {
-      from.cancel();
-      store.rollback();
-      storage.kv.put(REJECTED_SNAPSHOT, from.manifest.revision);
-      return new Error(`The snapshot of ${spec.name} could not be used. Reboot the machine to boot it without.`, { cause: error });
-    };
-    /** The checkpoint that the machine continues from. */
-    const continues = saved !== undefined && saved.spec === specText && saved.format === RAM_FORMAT && !saved.poweredOff;
-    const checkpoint = saved !== undefined && continues && !fresh ? saved : null;
-    if (saved && !checkpoint) {
-      // A machine that was switched off or changed, or that an older engine saved, keeps its
-      // disks and nothing else
-      store.discard(CHECKPOINT, [Kind.ram, Kind.video, Kind.state]);
-    }
-    if (!copy) events.status(checkpoint ? "restoring" : "starting", spec.name);
 
     const ram = new RamPages(store);
     const sizes = store.record<Partial<Record<Drive, number>>>("media-sizes") ?? {};
@@ -226,13 +212,48 @@ export class Machine {
         size,
         media,
         (error) => parts.machine?.fail(`Reading the ${drive} image failed: ${error.message}`),
-        (first, last) => (copy && copying ? copy.blocks(kind, first, last) : null),
+        (first, last) => parts.machine?.filling?.blocks(kind, first, last) ?? null,
       );
     }
     storage.kv.put("media-sizes", sizes);
 
     const kernel = spec.kernel && (await media.readAll(spec.kernel.image));
     const initrd = spec.kernel?.initrd && (await media.readAll(spec.kernel.initrd));
+
+    if (copy) {
+      // The index and the parts that the machine starts from came meanwhile. A snapshot that
+      // does not get this far is not used: the machine boots
+      const usable = await copy.prepared.then(
+        () => true,
+        (error: Error) => {
+          console.error(`The snapshot ${snapshot} was not used: ${error.message}`);
+          return false;
+        },
+      );
+      if (usable) {
+        const { stateBytes, clockMs, format } = copy.manifest;
+        saved = { spec: specText, stateBytes, clockMs, poweredOff: false, format };
+      } else {
+        storage.kv.put(REJECTED_SNAPSHOT, copy.manifest.revision);
+        copy = null;
+      }
+    }
+    /** The machine does not continue from the snapshot after all: nothing of it stays, and it boots when it is started again. */
+    const rejected = (from: SnapshotCopy, error: Error) => {
+      from.cancel();
+      store.rollback();
+      storage.kv.put(REJECTED_SNAPSHOT, from.manifest.revision);
+      return new Error(`The snapshot of ${spec.name} could not be used. Reboot the machine to boot it without.`, { cause: error });
+    };
+    /** The checkpoint that the machine continues from. */
+    const continues = saved !== undefined && saved.spec === specText && saved.format === RAM_FORMAT && !saved.poweredOff;
+    const checkpoint = saved !== undefined && continues && !fresh ? saved : null;
+    if (saved && !checkpoint) {
+      // A machine that was switched off or changed, or that an older engine saved, keeps its
+      // disks and nothing else
+      store.discard(CHECKPOINT, [Kind.ram, Kind.video, Kind.state]);
+    }
+    events.status(checkpoint ? "restoring" : "starting", spec.name);
 
     const jit = new Jit();
     const clock = new Clock(checkpoint?.clockMs ?? 0);
@@ -272,10 +293,10 @@ export class Machine {
           if (!ram.overfull && store.unsyncedBytes < SYNC_BYTES) emulator.v86.cpu.ram_writes_synced();
         },
         // While a snapshot is copied: the cpu waits for a page of it inside a run, and a
-        // device that copies guest memory waits for all of it (see ram.rs in Stratum)
-        pending: (page) => ram.pending(page),
-        wait: (page) => ram.wait(page),
-        filled: () => (copy && copying && !copy.done ? copy.finished : null),
+        // device that cannot say what it copies waits for all of it (see ram.rs in Stratum)
+        pending: (page) => parts.machine?.filling?.pending(Kind.ram, RamPages.groupOf(page)) ?? false,
+        wait: (page) => parts.machine?.filling?.block(Kind.ram, RamPages.groupOf(page)) ?? Promise.resolve(),
+        filled: () => parts.machine?.filling?.finished ?? null,
       },
       jit_modules: jit,
       network_adapter: (bus) => (parts.network = new Network(bus)),
@@ -312,13 +333,11 @@ export class Machine {
       ram.forget();
       if (copy) {
         const from = copy;
-        copying = true;
         from.begin();
         await from.started.catch((error: Error) => {
           throw rejected(from, error);
         });
         machine.follow(from, (error) => rejected(from, error));
-        events.status("restoring", spec.name);
       }
       const state = new Uint8Array(checkpoint.stateBytes);
       for (let at = 0; at < state.length; at += BLOCK_SIZE) {
@@ -333,8 +352,8 @@ export class Machine {
         if (copy && error instanceof Error) throw rejected(copy, error);
         throw error;
       }
-      if (ram.filling) cpu.ram_restore_from_filling_store();
-      else cpu.ram_restore_from_store(ram.storedPages());
+      // The pages of a snapshot that is still copied are the ones that its index names
+      cpu.ram_restore_from_store(copy ? RamPages.pagesOf(copy.ids(Kind.ram)) : ram.storedPages(), copy !== null);
       cpu.video_memory_restore((chunk, into) => store.read(Kind.video, chunk, into));
     }
 
@@ -347,7 +366,7 @@ export class Machine {
     });
 
     // A machine that still copies its snapshot says so when the copy is done (`follow`)
-    if (!machine.copy) events.status("running", spec.name);
+    if (!machine.filling) events.status("running", spec.name);
     await emulator.run();
     return machine;
   }
@@ -355,25 +374,32 @@ export class Machine {
   /**
    * The machine runs while `copy` fills its store, as far as the copy leaves it turns: its
    * status stays "restoring". Until the copy has finished, the cpu waits for memory that is
-   * still to come, disks and devices for what they copy (Disk, RamStore.wait), and frames from
-   * the network are kept.
+   * still to come, disks and devices for what they copy (Disk, FillingRamStore), frames from
+   * the network are kept, and the clock runs on its own count.
    */
   private follow(copy: SnapshotCopy, rejected: (error: Error) => Error): void {
-    this.copy = copy;
-    this.ram.filling = copy;
+    this.filling = copy;
     this.clock.alone = true;
     this.network?.hold();
     void copy.finished.then(
       () => {
+        this.filling = null;
+        // A run that waits now goes on first: the cpu takes this at its next run (see
+        // ram_set_filling in Stratum), and what the network raises meanwhile waits for that
         this.cpu.ram_filled();
-        this.ram.filling = null;
-        this.copy = null;
         this.clock.alone = false;
+        // The time until here has not passed for the guest (see takeTurn)
+        this.stood = true;
         this.network?.release();
-        // Until here, viewers see the machine and it answers little or not at all
+        // Until here, viewers saw the machine and it answered little or not at all
         if (this.state === "running") this.events.status("running", this.spec.name);
       },
-      (error: Error) => this.fail(rejected(error).message),
+      (error: Error) => {
+        // Stopped with the machine (`stop`): the store may be another machine's by now
+        if (this.filling !== copy) return;
+        this.filling = null;
+        this.fail(rejected(error).message);
+      },
     );
   }
 
@@ -511,7 +537,13 @@ export class Machine {
     this.idleUntil = 0;
     try {
       // The cpu may wait inside the run, for memory of a snapshot that is still copied
-      await resume();
+      const run = resume();
+      if (run) {
+        this.executing = run;
+        await run.finally(() => {
+          this.executing = null;
+        });
+      }
       const done = this.clock.endRun();
       // A guest that executed nothing and did not say how long it has nothing to do waits for
       // its clock to move: it sleeps for a moment instead of running again and again
@@ -632,7 +664,7 @@ export class Machine {
     while (this.saving) await this.saving;
     // A checkpoint is the whole machine: one that continues from a snapshot has it when the
     // copy has finished
-    if (this.copy) await this.copy.finished.catch(() => {});
+    if (this.filling) await this.filling.finished.catch(() => {});
     if (this.state !== "running") return false;
     let saved = false;
     this.saving = this.save(poweredOff)
@@ -666,6 +698,10 @@ export class Machine {
       pages++;
     };
     const putVideo = (chunk: number, bytes: Uint8Array) => this.store.write(Kind.video, chunk, bytes);
+    /** No run of the cpu is in progress: its memory and its state can be read (see `executing`). */
+    const settled = async () => {
+      while (this.executing) await this.executing.catch(() => {});
+    };
 
     if (!poweredOff) {
       // Most of what changed since the last checkpoint is written while the machine runs.
@@ -674,11 +710,13 @@ export class Machine {
       // the machine stands still for a moment where it would for seconds.
       let steps = Math.ceil((this.cpu.ram_get_stats().dirty_pages * SAVE_AHEAD_PASSES) / SAVE_STEP_PAGES);
       while (sound("running") && steps-- > 0 && this.cpu.ram_get_stats().dirty_pages > SAVE_STILL_PAGES) {
+        await settled();
         this.cpu.ram_save_changed(putRam, SAVE_STEP_PAGES);
         await this.ram.drain();
       }
       // Video memory likewise, once over: a guest that draws all the time changes it again anyway
       for (let chunks = 0; sound("running") && chunks < this.spec.videoMemoryMb * 16; chunks += SAVE_STEP_BLOCKS) {
+        await settled();
         const done = this.cpu.video_memory_save_changed(putVideo, SAVE_STEP_BLOCKS);
         if (this.store.unsyncedBytes >= SYNC_BYTES) await this.store.sync();
         if (done) break;
@@ -692,6 +730,8 @@ export class Machine {
     this.events.status("saving", this.spec.name);
     this.network?.hold();
 
+    // No run begins from here. One that is in progress ends first: it may start a disk
+    await settled();
     await Promise.all(this.disks.map((disk) => disk.drained()));
     // A read of an image that failed while the disks finished has failed the machine
     if (!sound("saving")) return false;
@@ -740,7 +780,9 @@ export class Machine {
     this.state = "stopped";
     this.wake?.();
     this.resume = null;
-    this.copy?.cancel();
+    const filling = this.filling;
+    this.filling = null;
+    filling?.cancel();
     this.network?.destroy();
     if (resume) {
       // The emulator stops when it is next asked to run
