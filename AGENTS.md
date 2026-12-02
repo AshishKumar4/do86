@@ -74,11 +74,29 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
   source, so nothing is devalued for it. A pack keeps passed-over modules after the others; one
   that it dropped and that is missed again begins with the worth of its siblings.
 - **Snapshots** (`src/engine/snapshot.ts`): the checkpoint of a booted machine in R2. A new machine
-  of the same catalog system (`Stored.os`) with no checkpoint of its own copies it and continues
-  from there. Each publication is a revision of its own; the manifest names the current one.
+  of the same catalog system (`Stored.os`) with no checkpoint of its own continues from it.
+  Each publication is a revision of its own; the manifest names the current one.
   `POST /api/machines/<id>/publish` with the admin token publishes; `e2e.ts --publish` does it for
-  every system that boots, once the guest is quiet. The copy asks for eight parts ahead of the
-  one it writes: 750 MB take 8 to 12 s.
+  every system that boots, once the guest is quiet.
+  - The parts come in an order: device state, video memory and the first megabyte of guest RAM
+    (`startParts`, one or two parts), then the RAM that was in the pool when the snapshot was
+    taken, then the rest. The object after the last part is the index: which blocks each part
+    holds.
+  - A machine starts when the first parts are in its store: its screen is there after a second
+    or two. `SnapshotCopy` brings the rest, eight parts ahead, and until it has, the status
+    stays "restoring" and the machine answers little or not at all: the platform holds what an
+    object sends until its writes are stored, and the copy writes all the time (see Platform
+    facts). The first checkpoint waits for the copy, frames from the network are kept, and the
+    clock runs on its own count (`Clock.alone`).
+  - What the guest needs before its part has come is asked for at once. The cpu waits for a page
+    inside a run, with the WebAssembly stack suspended (`ram_await` in Stratum,
+    `RamPages.wait`). A write that makes a device copy guest memory waits for that memory
+    first (`IO.register_write_copying` in Stratum: the regions of an IDE transfer, of AHCI
+    commands, of a floppy transfer; virtio waits for the whole copy), because the device could
+    not wait in the middle of its work. A disk waits for the blocks that it reads or writes
+    (`Disk`). Interrupts that devices raise meanwhile are delivered by the main loop, not
+    inside the call of the device.
+  - A snapshot without `startParts` is copied whole before the machine starts.
 - **What survives a deploy** (`dist/engine/manifest.json`): `id` changes with any engine change
   and is in the Worker Loader key. `snapshotFormat` is Stratum's `STATE_VERSION`, the form of
   guest RAM in the store and a digest of the BIOS files; snapshots are keyed by it. JIT packs are keyed by the media of the
@@ -254,11 +272,27 @@ Do not assume platform behaviour. These were measured; measure again before you 
   twice their bytes when loaded and 4.6 times when compiled, before any of them was optimised
   (Node 22, 306 modules, 8 MB). The cost follows the bytes, not the number of modules: one
   module for all would save nothing.
+- **What an object sends waits for its writes.** The platform holds the answers of an object
+  and its WebSocket messages until what it wrote before is stored (the output gate). An engine
+  that writes all the time is silent: while a snapshot of 712 MB was copied beside a running
+  machine, in 11 s, the owner got 15 answers to its calls for a turn, and the browser got no
+  message after the first second. A pause for the guest between the parts (`scheduler.wait(0)`,
+  36 ms each) gave it 13 runs and made the copy half as long again. So a machine that copies
+  its snapshot shows its screen and answers when the copy is done.
+- **An engine does not see what else it computes.** Its clock stands still while it computes,
+  so the time that a copy or a save takes beside the guest looks, in the time that the owner
+  tells, like time that the guest was busy: the clock measured 0 to 5 million instructions per
+  second during a copy and gave the guest as little work for half a minute after. The clock
+  ignores the told time meanwhile (`Clock.alone`).
 - **WebAssembly can wait for a promise** in an engine (2026-12-02): `WebAssembly.Suspending` and
   `WebAssembly.promising` are there and work. An import that is `Suspending` needs a `promising`
   call above it even when it returns a value, and JavaScript frames between the two fail
-  ("trying to suspend JS frames"). Nothing uses it yet. It is what a snapshot that is read on
-  demand would need: guest RAM is loaded inside synchronous WebAssembly.
+  ("trying to suspend JS frames"). A machine that continues from a snapshot waits for memory
+  this way (see Snapshots). So nothing that JavaScript calls inside the main loop may touch
+  guest memory that can be pending: the first version delivered an interrupt inside
+  `device_raise_irq`, called by a timer in JavaScript, and six of 25 systems failed at once with
+  that error. The main loop costs nothing more for it: 106.4 against 105.7 million interpreted
+  instructions per second under Node 25.
 - **A desktop needs more compiled code than an engine holds.** When Lubuntu opened a terminal, it
   interpreted 270 million instructions in 403 pages that had no module loaded; the 104 largest
   of those modules are 4 MiB and cover 37 %. An engine loads 4 MiB. What such a guest does

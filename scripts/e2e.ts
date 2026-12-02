@@ -349,6 +349,8 @@ function showsBooted(viewer: Viewer, expected: Booted): boolean {
   );
 }
 
+/** A machine has copied its snapshot within this long. The largest, 750 MB, takes 12 s alone. */
+const COPY_SECONDS = 120;
 /** A guest is quiet when its cpu was busy for less than this share of the time, for this long. Waited for at most SETTLE_SECONDS. */
 const SETTLED_BUSY = 0.2;
 const SETTLED_MS = 15_000;
@@ -473,6 +475,12 @@ async function test(os: string): Promise<Result> {
       ? `${viewer.width}x${viewer.height}, ${Math.round(viewer.litFraction() * 100)}% lit, ${Math.round(viewer.detailFraction() * 100)}% detail`
       : "text";
     check("boot", booted, `after ${Math.round((Date.now() - startedAt) / 1000)} s, ${mode}, state ${viewer.state}`);
+    // A machine that continues from a snapshot shows its screen first and answers when it has
+    // copied the snapshot: until then its status is "restoring"
+    if (booted && viewer.state !== "running") {
+      const answers = await viewer.until(() => viewer.state === "running", COPY_SECONDS);
+      check("answers", answers, `after ${Math.round((Date.now() - startedAt) / 1000)} s`);
+    }
     // The clock of the machine against this one, over ten seconds in which the machine is not
     // saved or reloaded (its clock stands still meanwhile). The stats come once a second
     let passed = 0;

@@ -131,6 +131,8 @@ export class Clock {
 
   private cpu: CpuClock | null = null;
   private executing = false;
+  /** See `alone`. */
+  private toldCounts = true;
   private runMsPerInstruction = 0;
   private interpretedBefore = 0;
 
@@ -183,6 +185,19 @@ export class Clock {
     return work;
   }
 
+  /**
+   * While something else than the guest takes the time of the engine, the told time says
+   * nothing about the guest: the clock runs on its own count alone. That is so while a
+   * snapshot is copied beside the machine: the copy computes between and inside the runs, for
+   * seconds in all, and the guest waits for memory inside a run. A clock that took that time
+   * for the guest's measured 0 to 5 million instructions per second and gave the guest as
+   * little work for half a minute after (2026-12-02).
+   */
+  set alone(alone: boolean) {
+    this.toldCounts = !alone;
+    this.interrupted();
+  }
+
   /** The engine waited this long for its storage: time passed without the guest. */
   waited(ms: number): void {
     this.pass(ms);
@@ -219,6 +234,14 @@ export class Clock {
   /** The time as the owner of the machine has it: not ahead of real time (see the top of this file). */
   sync(realNow: number): void {
     this.ticks++;
+    if (!this.toldCounts) {
+      // The told time stays where the clock is: nothing of this stretch is made up for later
+      this.origin = realNow - this.virtual;
+      this.told = this.virtual;
+      this.lead = this.virtual - this.counted;
+      this.idleAtCall = this.idle;
+      return;
+    }
     this.origin ??= realNow - this.virtual;
     let told = realNow - this.origin;
 

@@ -249,6 +249,8 @@ function connect(): void {
       case "frame":
       case "text":
         screen.show(message);
+        // A machine that copies its snapshot shows its screen before it answers
+        if (state === "restoring") overlay.hidden = true;
         break;
       case "status":
         setStatus(message.state, message.detail);

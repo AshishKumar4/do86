@@ -22,6 +22,7 @@ const manifestSchema: z.ZodType<SnapshotManifest> = z.object({
   parts: z.int().positive(),
   blocks: z.int().positive(),
   bytes: z.int().nonnegative(),
+  startParts: z.int().positive().optional(),
 });
 
 /** Where the manifest of a snapshot is. Snapshots are per format (see `snapshotFormat` of the engine's manifest). */

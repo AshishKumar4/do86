@@ -34,6 +34,12 @@ export class Disk implements DiskBuffer {
     private readonly media: Media,
     /** Called once when the image cannot be read. The device that asked gets no answer. */
     private readonly onFailure: (error: Error) => void,
+    /**
+     * While the store is filled from a snapshot: resolves when it has the blocks `first` to
+     * `last` of this disk that the snapshot brings, which are the ones that the guest wrote.
+     * Null when none of them is still to come.
+     */
+    private readonly coming: (first: number, last: number) => Promise<void> | null,
   ) {
     this.blockCount = Math.ceil(byteLength / BLOCK_SIZE);
   }
@@ -54,12 +60,14 @@ export class Disk implements DiskBuffer {
     this.readBytes += length;
     // The device copies the data into guest memory, which may page memory out to the store: it
     // gets its answer when the store has room
-    if (this.store.unsyncedBytes < SYNC_BYTES && this.isLocalRange(start, length)) {
+    const coming = this.comingIn(start, length);
+    if (!coming && this.store.unsyncedBytes < SYNC_BYTES && this.isLocalRange(start, length)) {
       done(this.assemble(start, length));
       return;
     }
     this.busy++;
-    void this.fetched(start, length)
+    void Promise.resolve(coming)
+      .then(() => this.fetched(start, length))
       .then(() => this.roomInStore())
       .then(
         () => done(this.assemble(start, length)),
@@ -67,6 +75,10 @@ export class Disk implements DiskBuffer {
         (error: Error) => this.fail(error),
       )
       .finally(() => this.finish());
+  }
+
+  private comingIn(start: number, length: number): Promise<void> | null {
+    return this.coming(Math.floor(start / BLOCK_SIZE), Math.floor((start + Math.max(length, 1) - 1) / BLOCK_SIZE));
   }
 
   /** Resolves when the store takes more writes. */
@@ -79,7 +91,7 @@ export class Disk implements DiskBuffer {
   }
 
   get_from_cache(start: number, length: number): Uint8Array | undefined {
-    return this.isLocalRange(start, length) ? this.assemble(start, length) : undefined;
+    return !this.comingIn(start, length) && this.isLocalRange(start, length) ? this.assemble(start, length) : undefined;
   }
 
   set(start: number, data: Uint8Array, done: () => void): void {
@@ -87,12 +99,14 @@ export class Disk implements DiskBuffer {
     const first = Math.floor(start / BLOCK_SIZE);
     const last = Math.floor((start + data.length - 1) / BLOCK_SIZE);
     // A block that is written in part needs the rest of its content
-    const partial = [first, last].filter(
-      (block) =>
-        !this.isLocal(block) && (block * BLOCK_SIZE < start || (block + 1) * BLOCK_SIZE > start + data.length),
-    );
+    const partial = () =>
+      [first, last].filter(
+        (block) =>
+          !this.isLocal(block) && (block * BLOCK_SIZE < start || (block + 1) * BLOCK_SIZE > start + data.length),
+      );
 
-    if (partial.length === 0 && this.store.unsyncedBytes + data.length < SYNC_BYTES) {
+    const coming = this.comingIn(start, data.length);
+    if (!coming && partial().length === 0 && this.store.unsyncedBytes + data.length < SYNC_BYTES) {
       this.writeBlocks(start, data, first, last);
       done();
       return;
@@ -101,7 +115,8 @@ export class Disk implements DiskBuffer {
     // The device hands over a view of guest memory; it is ours only until we return
     const copy = data.slice();
     this.busy++;
-    void Promise.all(partial.map((block) => this.fetchAround(block)))
+    void Promise.resolve(coming)
+      .then(() => Promise.all(partial().map((block) => this.fetchAround(block))))
       .then(async () => {
         for (let block = first; block <= last; block++) {
           await this.roomInStore();

@@ -46,6 +46,11 @@ interface Version {
 export class BlockStore {
   /** Bytes written since the last sync. */
   unsyncedBytes = 0;
+  /**
+   * Of a copy that fills the store beside a machine (writeCopied), counted apart: the machine
+   * waits for the storage by what it wrote itself, and the copy by what it wrote.
+   */
+  unsyncedCopiedBytes = 0;
 
   private readonly versions = new Map<number, Version>();
   private readonly epochs: Epochs;
@@ -136,6 +141,15 @@ export class BlockStore {
     const slot = version === undefined ? 0 : version.epoch === current ? version.slot : 1 - version.slot;
 
     this.put(block, { epoch: current, slot }, bytes);
+    this.unsyncedBytes += bytes.length;
+  }
+
+  /** `write` for a copy that fills the store: counted in `unsyncedCopiedBytes`. */
+  writeCopied(kind: number, id: number, bytes: Uint8Array): void {
+    const before = this.unsyncedBytes;
+    this.write(kind, id, bytes);
+    this.unsyncedBytes = before;
+    this.unsyncedCopiedBytes += bytes.length;
   }
 
   private put(block: number, version: Version, bytes: Uint8Array): void {
@@ -146,7 +160,6 @@ export class BlockStore {
       isZero(bytes) ? new Uint8Array(0) : bytes,
     );
     this.versions.set(block, version);
-    this.unsyncedBytes += bytes.length;
   }
 
   /**
@@ -157,12 +170,14 @@ export class BlockStore {
     const block = kind * IDS_PER_KIND + id;
     if (this.versions.has(block)) return;
     this.put(block, { epoch: 0, slot: 0 }, bytes);
+    this.unsyncedBytes += bytes.length;
   }
 
   /** Resolves when everything written so far is durable. */
   async sync(): Promise<void> {
-    const bytes = this.unsyncedBytes;
+    const bytes = this.unsyncedBytes + this.unsyncedCopiedBytes;
     this.unsyncedBytes = 0;
+    this.unsyncedCopiedBytes = 0;
     const askedAt = performance.now();
     await this.storage.sync();
     const ms = performance.now() - askedAt;

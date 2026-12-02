@@ -10,7 +10,7 @@ import { Display } from "./display";
 import { Jit } from "./jit";
 import { Media, type ImageBucket } from "./media";
 import { Network } from "./network";
-import { exportSnapshot, importSnapshot, type SnapshotBucket, type SnapshotManifest } from "./snapshot";
+import { exportSnapshot, SnapshotCopy, type SnapshotBucket, type SnapshotManifest } from "./snapshot";
 import { RAM_FORMAT } from "../shared/formats";
 import { PAGE_SIZE, RamPages } from "./ram-pages";
 import { BLOCK_SIZE, BlockStore, Kind, SYNC_BYTES } from "./store";
@@ -91,11 +91,6 @@ interface Checkpoint {
   poweredOff: boolean;
   /** How its guest RAM lies in the store (RAM_FORMAT). */
   format?: number;
-  /**
-   * The revision of the snapshot that this checkpoint was copied from. The machine has not
-   * continued from it yet: its own first save replaces the record.
-   */
-  snapshot?: string;
 }
 
 export interface MachineEvents {
@@ -115,7 +110,9 @@ export class Machine {
   private state: MachineState = "running";
   private readonly clock: Clock;
 
-  private resume: (() => void) | null = null;
+  private resume: (() => Promise<void> | undefined) | null = null;
+  /** The snapshot that the machine continues from, while the store still gets its blocks. */
+  private copy: SnapshotCopy | null = null;
   /** Until when, by the clock of the machine, the guest has nothing to do. */
   private idleUntil = 0;
   private turns = 0;
@@ -174,17 +171,36 @@ export class Machine {
     const store = new BlockStore(storage);
     const media = new Media(bucket);
     const specText = JSON.stringify(spec);
+    const parts: { display?: Display; network?: Network; machine?: Machine } = {};
 
     let saved = store.record<Checkpoint>(CHECKPOINT);
+    /**
+     * The snapshot that a machine without a checkpoint of its own continues from. It is copied
+     * into the store while the machine starts and runs (see SnapshotCopy).
+     */
+    let copy: SnapshotCopy | null = null;
     if (!saved && !fresh && snapshot !== null) {
-      try {
-        saved = await Machine.fromSnapshot(store, bucket, snapshot, spec, events, storage.kv.get<string>(REJECTED_SNAPSHOT));
-      } catch (error) {
-        // A snapshot that cannot be used must not keep the system from booting
-        store.rollback();
-        console.error(`The snapshot ${snapshot} was not used: ${error instanceof Error ? error.message : String(error)}`);
+      // A snapshot that cannot be read must not keep the system from booting
+      const manifest = await bucket.snapshotManifest(snapshot).catch(() => null);
+      const usable = manifest?.spec === specText && manifest.format === RAM_FORMAT;
+      if (manifest && usable && manifest.revision !== storage.kv.get<string>(REJECTED_SNAPSHOT)) {
+        events.status("starting", `${spec.name}: loading snapshot`);
+        copy = new SnapshotCopy(store, bucket, snapshot, manifest, (fraction) => {
+          if (!parts.machine) events.status("starting", `${spec.name}: loading snapshot, ${Math.round(fraction * 100)}%`);
+        });
+        const { stateBytes, clockMs, format } = manifest;
+        saved = { spec: specText, stateBytes, clockMs, poweredOff: false, format };
       }
     }
+    /** The copy writes: before that, the emulator reads its disks while it is set up. */
+    let copying = false;
+    /** The machine does not continue from the snapshot after all: nothing of it stays, and it boots when it is started again. */
+    const rejected = (from: SnapshotCopy, error: Error) => {
+      from.cancel();
+      store.rollback();
+      storage.kv.put(REJECTED_SNAPSHOT, from.manifest.revision);
+      return new Error(`The snapshot of ${spec.name} could not be used. Reboot the machine to boot it without.`, { cause: error });
+    };
     /** The checkpoint that the machine continues from. */
     const continues = saved !== undefined && saved.spec === specText && saved.format === RAM_FORMAT && !saved.poweredOff;
     const checkpoint = saved !== undefined && continues && !fresh ? saved : null;
@@ -193,18 +209,24 @@ export class Machine {
       // disks and nothing else
       store.discard(CHECKPOINT, [Kind.ram, Kind.video, Kind.state]);
     }
-    events.status(checkpoint ? "restoring" : "starting", spec.name);
+    if (!copy) events.status(checkpoint ? "restoring" : "starting", spec.name);
 
     const ram = new RamPages(store);
-    const parts: { display?: Display; network?: Network; machine?: Machine } = {};
     const sizes = store.record<Partial<Record<Drive, number>>>("media-sizes") ?? {};
     const disks: Partial<Record<Drive, Disk>> = {};
     for (const [index, drive] of DRIVES.entries()) {
       const source: MediaSource | undefined = spec[drive];
       if (!source) continue;
       const size = (sizes[drive] ??= await media.size(source));
-      disks[drive] = new Disk(store, Kind.disk + index, source, size, media, (error) =>
-        parts.machine?.fail(`Reading the ${drive} image failed: ${error.message}`),
+      const kind = Kind.disk + index;
+      disks[drive] = new Disk(
+        store,
+        kind,
+        source,
+        size,
+        media,
+        (error) => parts.machine?.fail(`Reading the ${drive} image failed: ${error.message}`),
+        (first, last) => (copy && copying ? copy.blocks(kind, first, last) : null),
       );
     }
     storage.kv.put("media-sizes", sizes);
@@ -249,6 +271,11 @@ export class Machine {
           // long as the storage takes writes, it need not wait
           if (!ram.overfull && store.unsyncedBytes < SYNC_BYTES) emulator.v86.cpu.ram_writes_synced();
         },
+        // While a snapshot is copied: the cpu waits for a page of it inside a run, and a
+        // device that copies guest memory waits for all of it (see ram.rs in Stratum)
+        pending: (page) => ram.pending(page),
+        wait: (page) => ram.wait(page),
+        filled: () => (copy && copying && !copy.done ? copy.finished : null),
       },
       jit_modules: jit,
       network_adapter: (bus) => (parts.network = new Network(bus)),
@@ -283,6 +310,16 @@ export class Machine {
       // Setting up the emulator may have paged memory out: none of that belongs to the checkpoint
       store.rollback();
       ram.forget();
+      if (copy) {
+        const from = copy;
+        copying = true;
+        from.begin();
+        await from.started.catch((error: Error) => {
+          throw rejected(from, error);
+        });
+        machine.follow(from, (error) => rejected(from, error));
+        events.status("restoring", spec.name);
+      }
       const state = new Uint8Array(checkpoint.stateBytes);
       for (let at = 0; at < state.length; at += BLOCK_SIZE) {
         const block = new Uint8Array(BLOCK_SIZE);
@@ -292,16 +329,12 @@ export class Machine {
       try {
         await emulator.restore_state(state.buffer);
       } catch (error) {
-        if (checkpoint.snapshot === undefined) throw error;
-        // The snapshot is not one that this emulator continues from. Nothing of it stays, and
-        // the machine boots when it is started again
-        store.discard(CHECKPOINT, [Kind.ram, Kind.video, Kind.state, ...DRIVES.map((_, index) => Kind.disk + index)]);
-        ram.forget();
-        storage.kv.put(REJECTED_SNAPSHOT, checkpoint.snapshot);
-        await store.sync();
-        throw new Error(`The snapshot of ${spec.name} could not be used. Reboot the machine to boot it without.`, { cause: error });
+        // The snapshot is not one that this emulator continues from
+        if (copy && error instanceof Error) throw rejected(copy, error);
+        throw error;
       }
-      cpu.ram_restore_from_store(ram.storedPages());
+      if (ram.filling) cpu.ram_restore_from_filling_store();
+      else cpu.ram_restore_from_store(ram.storedPages());
       cpu.video_memory_restore((chunk, into) => store.read(Kind.video, chunk, into));
     }
 
@@ -313,45 +346,39 @@ export class Machine {
       events.poweredOff(machine);
     });
 
-    events.status("running", spec.name);
+    // A machine that still copies its snapshot says so when the copy is done (`follow`)
+    if (!machine.copy) events.status("running", spec.name);
     await emulator.run();
     return machine;
   }
 
   /**
-   * Copy the snapshot into the store and make it the checkpoint. Returns undefined if there is
-   * none of this machine, or only the revision `rejected`, which this machine could not use.
+   * The machine runs while `copy` fills its store, as far as the copy leaves it turns: its
+   * status stays "restoring". Until the copy has finished, the cpu waits for memory that is
+   * still to come, disks and devices for what they copy (Disk, RamStore.wait), and frames from
+   * the network are kept.
    */
-  private static async fromSnapshot(
-    store: BlockStore,
-    bucket: SnapshotBucket,
-    name: string,
-    spec: MachineSpec,
-    events: MachineEvents,
-    rejected: string | undefined,
-  ): Promise<Checkpoint | undefined> {
-    const specText = JSON.stringify(spec);
-    const manifest = await bucket.snapshotManifest(name);
-    if (manifest?.spec !== specText || manifest.format !== RAM_FORMAT || manifest.revision === rejected) return undefined;
-    events.status("starting", `${spec.name}: loading snapshot`);
-    await importSnapshot(store, bucket, name, manifest, (fraction) =>
-      events.status("starting", `${spec.name}: loading snapshot, ${Math.round(fraction * 100)}%`),
+  private follow(copy: SnapshotCopy, rejected: (error: Error) => Error): void {
+    this.copy = copy;
+    this.ram.filling = copy;
+    this.clock.alone = true;
+    this.network?.hold();
+    void copy.finished.then(
+      () => {
+        this.cpu.ram_filled();
+        this.ram.filling = null;
+        this.copy = null;
+        this.clock.alone = false;
+        this.network?.release();
+        // Until here, viewers see the machine and it answers little or not at all
+        if (this.state === "running") this.events.status("running", this.spec.name);
+      },
+      (error: Error) => this.fail(rejected(error).message),
     );
-    const checkpoint: Checkpoint = {
-      spec: specText,
-      stateBytes: manifest.stateBytes,
-      clockMs: manifest.clockMs,
-      poweredOff: false,
-      format: manifest.format,
-      snapshot: manifest.revision,
-    };
-    store.commit(CHECKPOINT, checkpoint);
-    await store.sync();
-    return checkpoint;
   }
 
   /** Called by the emulator after each run of the cpu. */
-  private yielded(idleMs: number, resume: () => void): void {
+  private yielded(idleMs: number, resume: () => Promise<void> | undefined): void {
     this.resume = resume;
     this.idleUntil = idleMs > 0 ? this.clock.now() + idleMs : 0;
     // A guest that sleeps: a device has work for it
@@ -413,7 +440,7 @@ export class Machine {
       }
 
       if (!this.resume) return;
-      const work = this.execute(this.resume, Math.min(workLeft, this.clock.workIn(TURN_MS - spentMs)));
+      const work = await this.execute(this.resume, Math.min(workLeft, this.clock.workIn(TURN_MS - spentMs)));
       workLeft -= work;
       spentMs += Math.max(work * this.clock.msPerInstruction, RUN_MS_MIN);
       if (this.stands()) return;
@@ -476,14 +503,15 @@ export class Machine {
   }
 
   /** Run the cpu for `work` at most. Returns the work that it did. */
-  private execute(resume: () => void, work: number): number {
+  private async execute(resume: () => Promise<void> | undefined, work: number): Promise<number> {
     this.turns++;
     this.cpu.set_main_loop_work(work);
     this.clock.beginRun();
     this.resume = null;
     this.idleUntil = 0;
     try {
-      resume();
+      // The cpu may wait inside the run, for memory of a snapshot that is still copied
+      await resume();
       const done = this.clock.endRun();
       // A guest that executed nothing and did not say how long it has nothing to do waits for
       // its clock to move: it sleeps for a moment instead of running again and again
@@ -585,7 +613,15 @@ export class Machine {
       const checkpoint = this.store.record<Checkpoint>(CHECKPOINT);
       if (!checkpoint) return;
       const { spec, stateBytes, clockMs } = checkpoint;
-      manifest = { spec, stateBytes, clockMs, format: RAM_FORMAT, ...(await exportSnapshot(this.store, bucket, name)) };
+      // Copied: the bitmap is the emulator's until its next call
+      const resident = this.cpu.ram_resident_pages().slice();
+      const used = (block: number) => {
+        for (let page = block * PAGES_PER_BLOCK; page < (block + 1) * PAGES_PER_BLOCK; page++) {
+          if (((resident[page >> 3] ?? 0) & (1 << (page & 7))) !== 0) return true;
+        }
+        return false;
+      };
+      manifest = { spec, stateBytes, clockMs, format: RAM_FORMAT, ...(await exportSnapshot(this.store, bucket, name, used)) };
       await bucket.putSnapshotManifest(name, manifest);
     });
     return manifest;
@@ -594,6 +630,9 @@ export class Machine {
   /** Save the machine, then do `afterwards` while it still stands still. Returns false if nothing was saved. */
   private async saved(poweredOff: boolean, afterwards: () => Promise<void>): Promise<boolean> {
     while (this.saving) await this.saving;
+    // A checkpoint is the whole machine: one that continues from a snapshot has it when the
+    // copy has finished
+    if (this.copy) await this.copy.finished.catch(() => {});
     if (this.state !== "running") return false;
     let saved = false;
     this.saving = this.save(poweredOff)
@@ -701,11 +740,12 @@ export class Machine {
     this.state = "stopped";
     this.wake?.();
     this.resume = null;
+    this.copy?.cancel();
     this.network?.destroy();
     if (resume) {
       // The emulator stops when it is next asked to run
       const stopped = this.emulator.stop();
-      resume();
+      await resume();
       await stopped;
     }
   }

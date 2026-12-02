@@ -658,6 +658,9 @@ DMA.prototype.update_mask = function(channel, value) {
       );
   }
 };
+DMA.prototype.channel_guest_memory = function(need, channel) {
+  need(this.address_get_8bit(channel), 65536);
+};
 DMA.prototype.do_read = function(buffer, start, len, channel, fn) {
   var read_count = this.count_get_8bit(channel), addr = this.address_get_8bit(channel);
   if ("" + channel, 16, "" + h(addr) + h(read_count), 16, len < read_count && ("" + h(len) + h(read_count), 16, void 0), start + read_count > buffer.byteLength)
@@ -697,7 +700,7 @@ DMA.prototype.flipflop_read = function(dword) {
 // src/io.js
 var LOG_ALL_IO = !1;
 function IO(cpu) {
-  this.ports = [], this.cpu = cpu;
+  this.ports = [], this.cpu = cpu, this.mmap_copying = /* @__PURE__ */ new Map();
   for (var i = 0; i < 65536; i++)
     this.ports[i] = this.create_empty_entry();
   for (var memory_size = cpu.guest_memory_size, i = 0; i < memory_size / MMAP_BLOCK_SIZE; i++)
@@ -727,7 +730,9 @@ IO.prototype.create_empty_entry = function() {
     write8: this.empty_port_write,
     write16: this.empty_port_write,
     write32: this.empty_port_write,
-    device: void 0
+    device: void 0,
+    // See register_write_copying
+    copies_guest_memory: !1
   };
 };
 IO.prototype.empty_port_read8 = function() {
@@ -785,10 +790,17 @@ IO.prototype.mmap_write32_shim = function(addr, value) {
   var aligned_addr = addr >>> MMAP_BLOCK_BITS, fn = this.cpu.memory_map_write8[aligned_addr];
   fn(addr, value & 255), fn(addr + 1, value >> 8 & 255), fn(addr + 2, value >> 16 & 255), fn(addr + 3, value >>> 24);
 };
-IO.prototype.mmap_register = function(addr, size, read_func8, write_func8, read_func32, write_func32) {
+IO.prototype.mmap_register = function(addr, size, read_func8, write_func8, read_func32, write_func32, copies_guest_memory) {
   "" + h(addr >>> 0, 8) + h(size, 8), 32, addr & MMAP_BLOCK_SIZE - 1, size && size & MMAP_BLOCK_SIZE - 1, read_func32 || (read_func32 = this.mmap_read32_shim.bind(this)), write_func32 || (write_func32 = this.mmap_write32_shim.bind(this));
   for (var aligned_addr = addr >>> MMAP_BLOCK_BITS; size > 0; aligned_addr++)
-    this.cpu.memory_map_read8[aligned_addr] = read_func8, this.cpu.memory_map_write8[aligned_addr] = write_func8, this.cpu.memory_map_read32[aligned_addr] = read_func32, this.cpu.memory_map_write32[aligned_addr] = write_func32, size -= MMAP_BLOCK_SIZE;
+    this.cpu.memory_map_read8[aligned_addr] = read_func8, this.cpu.memory_map_write8[aligned_addr] = write_func8, this.cpu.memory_map_read32[aligned_addr] = read_func32, this.cpu.memory_map_write32[aligned_addr] = write_func32, copies_guest_memory && this.mmap_copying.set(aligned_addr, copies_guest_memory), size -= MMAP_BLOCK_SIZE;
+};
+IO.prototype.register_write_copying = function(port_addr, memory) {
+  this.ports[port_addr].copies_guest_memory = memory || !0;
+};
+IO.prototype.mmap_copies_guest_memory = function(addr) {
+  let copies = this.mmap_copying.get(addr >>> MMAP_BLOCK_BITS);
+  return copies && copies(addr);
 };
 IO.prototype.port_write8 = function(port_addr, data) {
   var entry = this.ports[port_addr];
@@ -3044,13 +3056,13 @@ VirtIO.prototype.init_capabilities = function(capabilities) {
         };
         switch (field.bytes) {
           case 4:
-            this.cpu.io.register_read(port, this, shim_read8_on_32, void 0, read), this.cpu.io.register_read(port + 1, this, shim_read8_on_32), this.cpu.io.register_read(port + 2, this, shim_read8_on_32), this.cpu.io.register_read(port + 3, this, shim_read8_on_32), this.cpu.io.register_write(port, this, void 0, void 0, write);
+            this.cpu.io.register_read(port, this, shim_read8_on_32, void 0, read), this.cpu.io.register_read(port + 1, this, shim_read8_on_32), this.cpu.io.register_read(port + 2, this, shim_read8_on_32), this.cpu.io.register_read(port + 3, this, shim_read8_on_32), this.cpu.io.register_write(port, this, void 0, void 0, write), this.cpu.io.register_write_copying(port);
             break;
           case 2:
-            this.cpu.io.register_read(port, this, shim_read8_on_16, read, shim_read32_on_16), this.cpu.io.register_read(port + 1, this, shim_read8_on_16), this.cpu.io.register_write(port, this, void 0, write);
+            this.cpu.io.register_read(port, this, shim_read8_on_16, read, shim_read32_on_16), this.cpu.io.register_read(port + 1, this, shim_read8_on_16), this.cpu.io.register_write(port, this, void 0, write), this.cpu.io.register_write_copying(port);
             break;
           case 1:
-            this.cpu.io.register_read(port, this, read), this.cpu.io.register_write(port, this, write);
+            this.cpu.io.register_read(port, this, read), this.cpu.io.register_write(port, this, write), this.cpu.io.register_write_copying(port);
             break;
           default:
             "" + this.name + field.bytes;
@@ -4098,7 +4110,7 @@ function FloppyController(cpu, fda_image, fdb_image, fdc_config) {
     new FloppyDrive("fdb", fdc_config?.fdb, fdb_image, CMOS_FDD_TYPE_1440)
   ], Object.seal(this), this.cpu.devices.rtc.cmos_write(CMOS_FLOPPY_DRIVE_TYPE, this.drives[0].drive_type << 4 | this.drives[1].drive_type);
   let fdc_io_base = 1008;
-  this.io.register_read(fdc_io_base | REG_SRA, this, this.read_reg_sra), this.io.register_read(fdc_io_base | REG_SRB, this, this.read_reg_srb), this.io.register_read(fdc_io_base | REG_DOR, this, this.read_reg_dor), this.io.register_read(fdc_io_base | REG_TDR, this, this.read_reg_tdr), this.io.register_read(fdc_io_base | REG_MSR, this, this.read_reg_msr), this.io.register_read(fdc_io_base | REG_FIFO, this, this.read_reg_fifo), this.io.register_read(fdc_io_base | REG_DIR, this, this.read_reg_dir), this.io.register_write(fdc_io_base | REG_DOR, this, this.write_reg_dor), this.io.register_write(fdc_io_base | REG_TDR, this, this.write_reg_tdr), this.io.register_write(fdc_io_base | REG_DSR, this, this.write_reg_dsr), this.io.register_write(fdc_io_base | REG_FIFO, this, this.write_reg_fifo), this.io.register_write(fdc_io_base | REG_CCR, this, this.write_reg_ccr), 8192;
+  this.io.register_read(fdc_io_base | REG_SRA, this, this.read_reg_sra), this.io.register_read(fdc_io_base | REG_SRB, this, this.read_reg_srb), this.io.register_read(fdc_io_base | REG_DOR, this, this.read_reg_dor), this.io.register_read(fdc_io_base | REG_TDR, this, this.read_reg_tdr), this.io.register_read(fdc_io_base | REG_MSR, this, this.read_reg_msr), this.io.register_read(fdc_io_base | REG_FIFO, this, this.read_reg_fifo), this.io.register_read(fdc_io_base | REG_DIR, this, this.read_reg_dir), this.io.register_write(fdc_io_base | REG_DOR, this, this.write_reg_dor), this.io.register_write(fdc_io_base | REG_TDR, this, this.write_reg_tdr), this.io.register_write(fdc_io_base | REG_DSR, this, this.write_reg_dsr), this.io.register_write(fdc_io_base | REG_FIFO, this, this.write_reg_fifo), this.io.register_write_copying(fdc_io_base | REG_FIFO, (need) => this.dma.channel_guest_memory(need, FDC_DMA_CHANNEL)), this.io.register_write(fdc_io_base | REG_CCR, this, this.write_reg_ccr), 8192;
 }
 FloppyController.prototype.build_cmd_lookup_table = function() {
   let CMD_DESCRIPTOR = [
@@ -4802,6 +4814,8 @@ function IDEChannel(controller, channel_nr, channel_config, command_base, contro
     this.current_interface.write_data_port16(data);
   }, function(data) {
     this.current_interface.write_data_port32(data);
+  }), cpu.io.register_write_copying(this.command_base | ATA_REG_DATA, (need) => {
+    this.dma_status & 1 && this.dma_guest_memory(need);
   }), cpu.io.register_write(this.command_base | ATA_REG_FEATURES, this, function(data) {
     LOG_DETAILS & LOG_DETAIL_REG_IO && (this.current_interface.name + "" + h(data), 32768, void 0), this.master.features_reg = (this.master.features_reg << 8 | data) & 65535, this.slave.features_reg = (this.slave.features_reg << 8 | data) & 65535;
   }), cpu.io.register_write(this.command_base | ATA_REG_SECTOR, this, function(data) {
@@ -4831,7 +4845,7 @@ function IDEChannel(controller, channel_nr, channel_config, command_base, contro
     this.dma_write_command8,
     void 0,
     this.dma_write_command
-  ), cpu.io.register_read(
+  ), cpu.io.register_write_copying(bus_master_base | BMI_REG_COMMAND, (need) => this.dma_guest_memory(need)), cpu.io.register_read(
     bus_master_base | BMI_REG_STATUS,
     this,
     this.dma_read_status
@@ -4879,6 +4893,11 @@ IDEChannel.prototype.dma_read_command8 = function() {
 };
 IDEChannel.prototype.dma_write_command = function(value) {
   LOG_DETAILS & LOG_DETAIL_RW_DMA && (this.current_interface.name + "" + h(value), 32768, void 0), this.dma_write_command8(value & 255), this.dma_write_status(value >> 16 & 255);
+};
+IDEChannel.prototype.dma_guest_memory = function(need) {
+  for (let entry = this.prdt_addr, i = 0; i < 8192; entry += 8, i++)
+    if (!need(entry, 8) || (need(this.cpu.read32s(entry), this.cpu.read16(entry + 4) || 65536), this.cpu.read8(entry + 7) & 128))
+      return;
 };
 IDEChannel.prototype.dma_write_command8 = function(value) {
   LOG_DETAILS & LOG_DETAIL_RW_DMA && (this.current_interface.name + "" + h(value), 32768, void 0);
@@ -5867,7 +5886,13 @@ function AHCIController(cpu, disks) {
       this.write32(register, this.read32(register) & ~(255 << shift) | value << shift);
     },
     (addr) => this.read32(offset(addr)),
-    (addr, value) => this.write32(offset(addr), value)
+    (addr, value) => this.write32(offset(addr), value),
+    // Commands that are issued read their tables in guest memory, and copy their data
+    (addr) => {
+      let port = offset(addr) >= HBA_PORTS && this.ports[offset(addr) - HBA_PORTS >> 7];
+      if (!(!port || (offset(addr) & HBA_PORT_SIZE - 1 & -4) !== PORT_CI))
+        return (need, value) => port.command_guest_memory(need, value << 8 * (addr & 3));
+    }
   ), cpu.devices.pci.register_device(this);
 }
 AHCIController.prototype.read32 = function(offset) {
@@ -6085,6 +6110,17 @@ AHCIPort.prototype.send_pio_setup_fis = function(length) {
     fis[0] = FIS_TYPE_PIO_SETUP, fis[1] = 96, fis[2] = ATA_SR_DRDY2 | ATA_SR_DSC2 | 8, fis[15] = ATA_SR_DRDY2 | ATA_SR_DSC2, fis[16] = length & 255, fis[17] = length >> 8, this.cpu.write_blob(fis, this.fis_base + RFIS_PIO_SETUP);
   }
   this.interrupt_status |= IS_PSS;
+};
+AHCIPort.prototype.command_guest_memory = function(need, issued) {
+  need(this.fis_base, 256);
+  for (let slots = this.command_issue | issued, slot = 0; slot < 32; slot++) {
+    let header_addr = this.command_list_base + slot * 32;
+    if (!(slots >>> slot & 1) || !need(header_addr, 32)) continue;
+    let table_addr = this.cpu.read32s(header_addr + 8), prdt_length = this.cpu.read32s(header_addr) >>> 16;
+    if (need(table_addr, 128 + prdt_length * 16))
+      for (let { addr, length } of this.prdt_entries(table_addr, prdt_length))
+        need(addr, length);
+  }
 };
 AHCIPort.prototype.prdt_entries = function(table_addr, prdt_length) {
   let entries = [];
@@ -8922,6 +8958,27 @@ CPU23.prototype.ram_restore_from_store = function(stored_pages) {
     bitmap[page >> 3] |= 1 << (page & 7);
   this.ram_restore(), this.jit_clear_all_funcs();
 };
+CPU23.prototype.ram_restore_from_filling_store = function() {
+  new Uint8Array(this.wasm_memory.buffer, this.ram_stored_bitmap(), 131072).fill(255), this.ram_set_filling(!0), this.ram_restore(), this.jit_clear_all_funcs();
+};
+CPU23.prototype.ram_filled = function() {
+  this.ram_set_filling(!1);
+};
+CPU23.prototype.guest_memory_pending = function(copies, value) {
+  let store = this.ram_store, filled = store.filled();
+  if (!filled || copies === !0)
+    return filled;
+  let pages = /* @__PURE__ */ new Set();
+  return copies((addr, length) => {
+    let first = addr >>> 12, last = Math.min((addr >>> 0) + length - 1, 4294967295) >>> 12, present = !0;
+    for (let page = first; page <= last; page++)
+      store.pending(page) && (pages.add(page), present = !1);
+    return present;
+  }, value), pages.size ? Promise.all(Array.from(pages, (page) => store.wait(page))) : null;
+};
+CPU23.prototype.ram_resident_pages = function() {
+  return new Uint8Array(this.wasm_memory.buffer, this.ram_resident_bitmap(), 131072);
+};
 CPU23.prototype.video_memory_unsaved = function() {
   return new Uint16Array(
     this.wasm_memory.buffer,
@@ -8980,7 +9037,7 @@ CPU23.prototype.wasm_patch = function() {
     let f = get_optional_import(name);
     return console.assert(f, "Missing import: " + name), f;
   };
-  this.reset_cpu = get_import("reset_cpu"), this.getiopl = get_import("getiopl"), this.get_eflags = get_import("get_eflags"), this.handle_irqs = get_import("handle_irqs"), this.main_loop = get_import("main_loop"), this.set_jit_config = get_import("set_jit_config"), this.read8 = get_import("guest_read8"), this.read16 = get_import("guest_read16"), this.read32s = get_import("guest_read32s"), this.write8 = get_import("guest_write8"), this.write16 = get_import("guest_write16"), this.write32 = get_import("guest_write32"), this.in_mapped_range = get_import("in_mapped_range"), this.fpu_load_tag_word = get_import("fpu_load_tag_word"), this.fpu_load_status_word = get_import("fpu_load_status_word"), this.fpu_get_sti_f64 = get_import("fpu_get_sti_f64"), this.translate_address_system_read = get_import("translate_address_system_read_js"), this.get_seg_cs = get_import("get_seg_cs"), this.get_real_eip = get_import("get_real_eip"), this.clear_tlb = get_import("clear_tlb"), this.full_clear_tlb = get_import("full_clear_tlb"), this.update_state_flags = get_import("update_state_flags"), this.set_tsc = get_import("set_tsc"), this.store_current_tsc = get_import("store_current_tsc"), this.set_cpuid_level = get_import("set_cpuid_level"), this.device_raise_irq = get_import("device_raise_irq"), this.device_lower_irq = get_import("device_lower_irq"), this.apic_timer = get_import("apic_timer"), this.smp_init = get_import("smp_init"), this.smp_state_addr = get_import("smp_state_addr"), this.smp_state_size = get_import("smp_state_size"), this.jit_clear_cache = get_import("jit_clear_cache_js"), this.jit_dirty_cache = get_import("jit_dirty_cache"), this.codegen_finalize_finished = get_import("codegen_finalize_finished"), this.jit_unit_description = get_import("jit_unit_description"), this.allocate_memory = get_import("allocate_memory"), this.is_memory_zeroed = get_import("is_memory_zeroed"), this.ram_init = get_import("ram_init"), this.ram_host = get_import("ram_host"), this.ram_restore = get_import("ram_restore"), this.ram_stored_bitmap = get_import("ram_stored_bitmap"), this.ram_take_dirty = get_import("ram_take_dirty"), this.ram_dirty_list = get_import("ram_dirty_list"), this.ram_stats = get_import("ram_stats"), this.ram_writes_synced = get_import("ram_writes_synced"), this.set_main_loop_work = get_import("set_main_loop_work"), this.clock_begin = get_import("clock_begin"), this.clock_now = get_import("clock_now"), this.clock_end = get_import("clock_end"), this.get_interpreted_work = get_import("get_interpreted_work"), this.get_unavailable_work = get_import("get_unavailable_work"), this.svga_allocate_memory = get_import("svga_allocate_memory"), this.svga_allocate_dest_buffer = get_import("svga_allocate_dest_buffer"), this.svga_fill_pixel_buffer = get_import("svga_fill_pixel_buffer"), this.svga_fill_pixel_buffer_8bpp = get_import("svga_fill_pixel_buffer_8bpp"), this.svga_palette_get_ptr = get_import("svga_palette_get_ptr"), this.svga_mark_dirty = get_import("svga_mark_dirty"), this.svga_unsaved_bitmap = get_import("svga_unsaved_bitmap"), this.get_pic_addr_master = get_import("get_pic_addr_master"), this.get_pic_addr_slave = get_import("get_pic_addr_slave"), this.get_apic_addr = get_import("get_apic_addr"), this.get_ioapic_addr = get_import("get_ioapic_addr"), this.zstd_create_ctx = get_import("zstd_create_ctx"), this.zstd_get_src_ptr = get_import("zstd_get_src_ptr"), this.zstd_free_ctx = get_import("zstd_free_ctx"), this.zstd_read = get_import("zstd_read"), this.zstd_read_free = get_import("zstd_read_free");
+  this.reset_cpu = get_import("reset_cpu"), this.getiopl = get_import("getiopl"), this.get_eflags = get_import("get_eflags"), this.handle_irqs = get_import("handle_irqs"), this.main_loop = get_import("main_loop"), this.set_jit_config = get_import("set_jit_config"), this.read8 = get_import("guest_read8"), this.read16 = get_import("guest_read16"), this.read32s = get_import("guest_read32s"), this.write8 = get_import("guest_write8"), this.write16 = get_import("guest_write16"), this.write32 = get_import("guest_write32"), this.in_mapped_range = get_import("in_mapped_range"), this.fpu_load_tag_word = get_import("fpu_load_tag_word"), this.fpu_load_status_word = get_import("fpu_load_status_word"), this.fpu_get_sti_f64 = get_import("fpu_get_sti_f64"), this.translate_address_system_read = get_import("translate_address_system_read_js"), this.get_seg_cs = get_import("get_seg_cs"), this.get_real_eip = get_import("get_real_eip"), this.clear_tlb = get_import("clear_tlb"), this.full_clear_tlb = get_import("full_clear_tlb"), this.update_state_flags = get_import("update_state_flags"), this.set_tsc = get_import("set_tsc"), this.store_current_tsc = get_import("store_current_tsc"), this.set_cpuid_level = get_import("set_cpuid_level"), this.device_raise_irq = get_import("device_raise_irq"), this.device_lower_irq = get_import("device_lower_irq"), this.apic_timer = get_import("apic_timer"), this.smp_init = get_import("smp_init"), this.smp_state_addr = get_import("smp_state_addr"), this.smp_state_size = get_import("smp_state_size"), this.jit_clear_cache = get_import("jit_clear_cache_js"), this.jit_dirty_cache = get_import("jit_dirty_cache"), this.codegen_finalize_finished = get_import("codegen_finalize_finished"), this.jit_unit_description = get_import("jit_unit_description"), this.allocate_memory = get_import("allocate_memory"), this.is_memory_zeroed = get_import("is_memory_zeroed"), this.ram_init = get_import("ram_init"), this.ram_host = get_import("ram_host"), this.ram_restore = get_import("ram_restore"), this.ram_stored_bitmap = get_import("ram_stored_bitmap"), this.ram_take_dirty = get_import("ram_take_dirty"), this.ram_dirty_list = get_import("ram_dirty_list"), this.ram_stats = get_import("ram_stats"), this.ram_writes_synced = get_import("ram_writes_synced"), this.ram_set_filling = get_import("ram_set_filling"), this.ram_resident_bitmap = get_import("ram_resident_bitmap"), this.set_main_loop_work = get_import("set_main_loop_work"), this.clock_begin = get_import("clock_begin"), this.clock_now = get_import("clock_now"), this.clock_end = get_import("clock_end"), this.get_interpreted_work = get_import("get_interpreted_work"), this.get_unavailable_work = get_import("get_unavailable_work"), this.svga_allocate_memory = get_import("svga_allocate_memory"), this.svga_allocate_dest_buffer = get_import("svga_allocate_dest_buffer"), this.svga_fill_pixel_buffer = get_import("svga_fill_pixel_buffer"), this.svga_fill_pixel_buffer_8bpp = get_import("svga_fill_pixel_buffer_8bpp"), this.svga_palette_get_ptr = get_import("svga_palette_get_ptr"), this.svga_mark_dirty = get_import("svga_mark_dirty"), this.svga_unsaved_bitmap = get_import("svga_unsaved_bitmap"), this.get_pic_addr_master = get_import("get_pic_addr_master"), this.get_pic_addr_slave = get_import("get_pic_addr_slave"), this.get_apic_addr = get_import("get_apic_addr"), this.get_ioapic_addr = get_import("get_ioapic_addr"), this.zstd_create_ctx = get_import("zstd_create_ctx"), this.zstd_get_src_ptr = get_import("zstd_get_src_ptr"), this.zstd_free_ctx = get_import("zstd_free_ctx"), this.zstd_read = get_import("zstd_read"), this.zstd_read_free = get_import("zstd_read_free");
 };
 CPU23.prototype.jit_force_generate = function(addr) {
   if (!this.jit_force_generate_unsafe) {
@@ -9111,7 +9168,7 @@ CPU23.prototype.create_memory = function(size, minimum_size, pool_size) {
   this.ram_init(size / RAM_PAGE_SIZE, pool_size / RAM_PAGE_SIZE), this.mem8 = view(Uint8Array, this.wasm_memory, memory_offset, pool_size), this.mem32s = view(Uint32Array, this.wasm_memory, memory_offset, pool_size >> 2);
 };
 CPU23.prototype.init = function(settings, device_bus) {
-  this.ram_store = settings.ram_store, this.jit_modules = settings.jit_modules, this.create_memory(
+  this.ram_store = settings.ram_store, this.jit_modules = settings.jit_modules, this.ram_store && this.ram_store.wait && (this.main_loop = WebAssembly.promising(this.wm.exports.main_loop)), this.create_memory(
     settings.memory_size || 64 * 1024 * 1024,
     settings.initrd ? 64 * 1024 * 1024 : 1024 * 1024,
     settings.memory_pool_size
@@ -9671,14 +9728,16 @@ v86.prototype.do_tick = function() {
   }
   this.idle = !1;
   let t = this.cpu.main_loop();
-  this.next_tick(t);
+  if (typeof t == "number") this.next_tick(t);
+  else return t.then((t2) => this.next_tick(t2));
 };
 v86.prototype.next_tick = function(t) {
   let tick = ++this.tick_counter;
   this.idle = !0, this.yield(t, tick);
 };
 v86.prototype.yield_callback = function(tick) {
-  tick === this.tick_counter && this.do_tick();
+  if (tick === this.tick_counter)
+    return this.do_tick();
 };
 v86.prototype.stop = function() {
   this.running && (this.stopping = !0);
@@ -12378,7 +12437,10 @@ function V86(options) {
   let bus = Bus.create();
   this.bus = bus[0], this.emulator_bus = bus[1];
   var cpu, wasm_memory;
-  let wasm_table = new WebAssembly.Table({ element: "anyfunc", initial: WASM_TABLE_SIZE + WASM_TABLE_OFFSET }), wasm_shared_funcs = {
+  let wasm_table = new WebAssembly.Table({ element: "anyfunc", initial: WASM_TABLE_SIZE + WASM_TABLE_OFFSET }), waits_for_ram = !!(options.ram_store && options.ram_store.wait), suspending = (f) => waits_for_ram ? new WebAssembly.Suspending(f) : f, when_ready = (copies, value, write) => {
+    let pending = copies ? cpu.guest_memory_pending(copies, value) : null;
+    return pending ? pending.then(() => when_ready(copies, value, write)) : write();
+  }, port_write = (write) => suspending(waits_for_ram ? (addr, value) => when_ready(cpu.io.ports[addr].copies_guest_memory, value, () => write(addr, value)) : write), mmap_write = (write) => suspending(waits_for_ram ? (addr, ...value) => when_ready(cpu.io.mmap_copies_guest_memory(addr), value[0], () => write(addr, ...value)) : write), wasm_shared_funcs = {
     cpu_exception_hook: (n) => this.cpu_exception_hook(n),
     run_hardware_timers: function(a, t) {
       return cpu.run_hardware_timers(a, t);
@@ -12404,39 +12466,49 @@ function V86(options) {
     io_port_read32: function(addr) {
       return cpu.io.port_read32(addr);
     },
-    io_port_write8: function(addr, value) {
+    io_port_write8: port_write((addr, value) => {
       cpu.io.port_write8(addr, value);
-    },
-    io_port_write16: function(addr, value) {
+    }),
+    io_port_write16: port_write((addr, value) => {
       cpu.io.port_write16(addr, value);
-    },
-    io_port_write32: function(addr, value) {
+    }),
+    io_port_write32: port_write((addr, value) => {
       cpu.io.port_write32(addr, value);
-    },
+    }),
     mmap_read8: function(addr) {
       return cpu.mmap_read8(addr);
     },
     mmap_read32: function(addr) {
       return cpu.mmap_read32(addr);
     },
-    mmap_write8: function(addr, value) {
+    mmap_write8: mmap_write((addr, value) => {
       cpu.mmap_write8(addr, value);
-    },
-    mmap_write16: function(addr, value) {
+    }),
+    mmap_write16: mmap_write((addr, value) => {
       cpu.mmap_write16(addr, value);
-    },
-    mmap_write32: function(addr, value) {
+    }),
+    mmap_write32: mmap_write((addr, value) => {
       cpu.mmap_write32(addr, value);
-    },
-    mmap_write64: function(addr, value0, value1) {
+    }),
+    mmap_write64: mmap_write((addr, value0, value1) => {
       cpu.mmap_write64(addr, value0, value1);
-    },
-    mmap_write128: function(addr, value0, value1, value2, value3) {
+    }),
+    mmap_write128: mmap_write((addr, value0, value1, value2, value3) => {
       cpu.mmap_write128(addr, value0, value1, value2, value3);
-    },
+    }),
     // Paged guest RAM (options.ram_store, see src/rust/cpu/ram.rs)
     ram_load: (page, ptr) => +options.ram_store.load(page, new Uint8Array(wasm_memory.buffer, ptr, 4096)),
     ram_store: (page, ptr) => options.ram_store.store(page, new Uint8Array(wasm_memory.buffer, ptr, 4096)),
+    // A store that is filled while the guest runs (options.ram_store.pending and wait):
+    // guest execution waits for a page with its WebAssembly stack suspended
+    ram_pending: (page) => +options.ram_store.pending(page),
+    ram_await: suspending((page) => {
+      if (!waits_for_ram) throw new Error("This host cannot wait for guest memory");
+      return options.ram_store.wait(page);
+    }),
+    ram_unavailable: (page) => {
+      throw new Error("Page " + page + " of guest memory was needed by a device before the store had it");
+    },
     log_from_wasm: function(offset, len) {
       let str = read_sized_string_from_mem(wasm_memory, offset, len);
       2;

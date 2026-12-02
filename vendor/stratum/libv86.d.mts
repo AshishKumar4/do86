@@ -24,6 +24,15 @@ export interface RamStore {
   load(page: number, into: Uint8Array): boolean;
   /** `bytes` is valid until the call returns. */
   store(page: number, bytes: Uint8Array): void;
+  /**
+   * For a store that is filled while the guest runs (CPU.ram_restore_from_filling_store): the
+   * store does not know yet what the page holds. With `wait`, the main loop returns a promise.
+   */
+  pending?(page: number): boolean;
+  /** Resolves when the store knows the page. The cpu waits for it inside a run. */
+  wait?(page: number): Promise<void>;
+  /** Resolves when the store is full, null if it is. A device that copies guest memory waits for it. */
+  filled?(): Promise<void> | null;
 }
 
 /** Modules of the JIT that the host compiled earlier (src/rust/jit.rs). */
@@ -147,6 +156,12 @@ export interface CPU {
   ram_save_changed(store: (page: number, bytes: Uint8Array) => void, maxPages: number): boolean;
   ram_save_low(store: (page: number, bytes: Uint8Array) => void): void;
   ram_restore_from_store(storedPages: Iterable<number>): void;
+  /** Take guest RAM from a store that is still filled (RamStore.pending, wait, filled). */
+  ram_restore_from_filling_store(): void;
+  /** The store is full: no page is pending any more. */
+  ram_filled(): void;
+  /** One bit per page: the page is in the pool. Valid until the next call. */
+  ram_resident_pages(): Uint8Array;
   ram_get_stats(): RamStats;
   /**
    * A run of the cpu ends after this much work, or when the guest has nothing to do. Work is
@@ -199,7 +214,8 @@ export interface V86Options {
   /** The clock of the emulated hardware, in milliseconds. */
   microtick(): number;
   /** Called after each run of the cpu with the time that the guest has nothing to do. */
-  yield(idleMs: number, resume: () => void): void;
+  /** `resume` runs the cpu. With RamStore.wait it returns a promise: the run may have waited for memory. */
+  yield(idleMs: number, resume: () => Promise<void> | undefined): void;
   ram_store: RamStore;
   jit_modules: JitModules;
   network_adapter(bus: Bus): { destroy(): void };

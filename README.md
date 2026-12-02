@@ -43,8 +43,8 @@ emulator's JIT produces WebAssembly. So the Durable Object loads the emulator as
 the Worker Loader, together with JIT modules from earlier runs. The JIT generates the same
 module for the same code and finds it by hash. Missing modules are collected, ranked by how
 much interpreted work they would have saved, and the best 4 MB are loaded the next time the
-engine restarts. A restart takes 2 to 4 s and keeps the screen. Machines that boot the same
-images share their modules.
+engine is loaded. That takes 2 s and keeps the screen. Machines that boot the same images share
+their modules.
 
 **Nothing can read real time.** Inside a facet, time stands still while code runs, and the
 clock of the Durable Object around it catches up with real time only every second or two. So
@@ -58,10 +58,13 @@ of the last checkpoint, and a checkpoint is one small write that commits everyth
 previous one. After a crash, memory, devices and disks are all from the same moment.
 
 **Checkpoints barely pause the machine.** Most changed memory is written while the machine
-runs. It only stops for the remainder and the device state.
+runs. It only stops for the remainder and the device state: 40 to 230 ms.
 
 **A snapshot is a checkpoint in the bucket**: memory, device state and the disk blocks the guest
-wrote, in 4 MB parts. A new machine copies the parts into its database as its first checkpoint.
+wrote, in 4 MB parts. The first part holds what a machine needs to start, so its screen is
+there after a second or two. The rest is copied behind it, and the machine answers when the
+copy is done. What the guest needs before its part has come is fetched at once, and the CPU
+waits for it.
 
 **The screen** is diffed in tiles against what the browsers have; only changed tiles are sent.
 
@@ -101,24 +104,24 @@ first pixel.
 | antiX 26, Lubuntu 18.04, Slax 12 | Desktop after 30 to 45 minutes |
 
 With a snapshot, a new machine does not boot: it continues where the published one was. Every
-catalog system has one. These are the times from the creation of a machine until it was there,
-with all 25 started at once:
+catalog system has one. The screen of a new machine is there one to two seconds after it was
+created. It answers when it has copied its snapshot:
 
-| System | From its snapshot |
-|---|---|
-| FreeDOS, MikeOS, ELKS | 1 s |
-| AqeousOS, KolibriOS, Tilck, NetBSD, 9front | 2 s |
-| Linux 6.8, Linux 4 | 3 s |
-| OpenBSD, FreeBSD, Damn Small Linux, HelenOS | 4 to 6 s |
-| SerenityOS, Tiny Core Linux 11, ToaruOS, ReactOS | 5 to 10 s |
-| MINIX 3, Redox | 10 to 12 s |
-| Haiku | 21 to 33 s |
-| SliTaz, Slax 12 | 25 to 32 s |
-| antiX 26, Lubuntu 18.04 | 37 to 58 s |
+| System | Snapshot | Answers after |
+|---|---|---|
+| FreeDOS, MikeOS, ELKS, AqeousOS, KolibriOS, Tilck, NetBSD, 9front, Linux 6.8, Linux 4, Tiny Core Linux 11, Redox | 1 to 181 MB | 1 to 4 s |
+| Damn Small Linux, OpenBSD, FreeBSD, ToaruOS, ReactOS | 51 to 121 MB | 2 s |
+| SerenityOS, MINIX 3, HelenOS | 82 to 112 MB | 3 s |
+| Haiku, Slax 12 | 444 to 491 MB | 6 s |
+| SliTaz, antiX 26 | 507 MB | 9 s |
+| Lubuntu 18.04 | 712 MB | 11 s |
+
+These are the times with all 25 started at once. Keys typed before a machine answers are kept
+for it.
 
 The three Linux desktops are there for this reason. A cold boot of a current desktop Linux takes
-half an hour or more. From a snapshot the desktop is there within a minute, with the compiled
-code of the machines before it. It is still a slow PC: the desktop answers, a browser in it is a
+half an hour or more. From a snapshot the desktop is there in seconds, with the compiled code of
+the machines before it. It is still a slow PC: the desktop answers, a browser in it is a
 test of patience.
 
 A snapshot belongs to a format, not to a build: it survives every change of do86 or of the
@@ -145,8 +148,6 @@ boots is published as the snapshot of its kind:
 bunx wrangler secret put ADMIN_TOKEN
 DO86_ADMIN_TOKEN=<the same> bun scripts/e2e.ts <host> --only boot --publish
 ```
-
-Snapshots belong to one build of the emulator. After a change to Stratum, publish them again.
 
 `wrangler.jsonc` names my domain and bucket. Change them to yours.
 
@@ -175,7 +176,7 @@ It builds Stratum and copies the result to `vendor/stratum`.
 - An engine has about 200 MB of memory for everything. 64 MB of guest memory and 4 MB of
   compiled code is what fits beside a 1280x800 screen; larger values ended as "exceeded memory".
 - The clock of a guest can be a few percent off, and it stands still while the machine is saved
-  or loaded again.
+  or loaded again, or waits for a part of its snapshot.
 - TCP connections from outside (`nc host port`, then the name of a machine) need a Spectrum
   application that points at the Worker. Without one, the code for it is there and nothing
   reaches it.
