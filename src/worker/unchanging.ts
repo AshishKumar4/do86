@@ -8,9 +8,17 @@ import { hedged, retried } from "../shared/retry";
 const CACHE_ORIGIN = "https://bucket.do86.internal/";
 const FOREVER = "public, max-age=31536000, immutable";
 /**
- * A read takes a second at most. One without an answer after this long is asked for again, past
- * the cache, and is noted with what it waited for (see shared/retry.ts).
+ * A read without an answer after this long is asked for again, past the cache: the first that
+ * answers counts. A read of 4 MB takes 0.1 to 0.3 s from the cache and under a second from the
+ * bucket. But the first read of the bucket after the cache did not have the object gets no
+ * answer at all, nearly every time, and a second one for the same object answers in 0.15 s
+ * (measured 2026-12-02; before that day it was rare). The cache of a data centre fills node by
+ * node, so a snapshot keeps having parts that one node does not have: with 10 s here, Haiku
+ * answered 75 to 100 s after it was created and Lubuntu after more than 150; with 1 s, after 17
+ * and 26; with this, after 15 and 19 (six machines at once).
  */
+const HEDGE_MS = 300;
+/** A read that took this long is noted with what it waited for (see shared/retry.ts). */
 const SLOW_MS = 10_000;
 
 /** What a read needs of the one who asks for it. */
@@ -45,7 +53,7 @@ export async function readUnchanging(
     answered.cache = since();
     return cached ? { data: await cached.arrayBuffer(), cached: true } : fromBucket("bucket");
   };
-  const { data, cached } = await hedged(throughCache(), SLOW_MS, () => fromBucket("bucket again"));
+  const { data, cached } = await hedged(throughCache(), HEDGE_MS, () => fromBucket("bucket again"));
 
   if (since() >= SLOW_MS) {
     const waits = Object.entries(answered).map(([name, ms]) => `${name} ${ms === null ? "no answer yet" : `after ${ms} ms`}`);
