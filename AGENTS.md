@@ -364,6 +364,15 @@ Do not assume platform behaviour. These were measured; measure again before you 
 - **The bookkeeping of the interpreter is not where its time goes.** It does four hash
   operations for every basic block (`jit_increase_hotness_and_maybe_compile`); an emulator
   without any of it interpreted about 5 % faster.
+- **A cache of decoded instructions would hit and save little** (measured 2026-12-02, before
+  building one). An interpreted instruction is one that was interpreted before in 94 to 99.6 %
+  of the cases, with 64 000 entries (Lubuntu opening a terminal and a file manager, a Haiku
+  application, a Linux boot). But decoding is cheap already: the interpreter is generated with
+  one arm per opcode, and what a cache can skip is the fetch of the bytes and the address of
+  the operand. An emulator that did that part twice for every instruction with a memory
+  operand was 6 to 11 % slower (three runs each, on a machine under load). A cache saves less
+  than that, because its lookup costs about what it skips. The time of the interpreter is in
+  the instructions themselves.
 - **What was tried against the size of modules and dropped**: generated code that calls the
   emulator for every memory access instead of looking the address up first. Modules were
   28 % smaller and a terminal took 7 s instead of 5.5 under Node
