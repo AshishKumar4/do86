@@ -69,8 +69,12 @@ export class Display implements ScreenAdapter {
     this.set_size_text(80, 25);
   }
 
-  /** What changed on the screen since the last call, or null if nothing did. */
-  capture(): Message | null {
+  /**
+   * What changed on the screen since the last call, or null if nothing did. `whole`: all of
+   * it, however much: for the first picture of a machine, which its viewers would else see
+   * grow band by band.
+   */
+  capture(whole = false): Message | null {
     this.rects = [];
     this.pixelBytes = 0;
     this.fillBuffer();
@@ -80,7 +84,7 @@ export class Display implements ScreenAdapter {
       this.textChanged = false;
       return this.text();
     }
-    this.takePending();
+    this.takePending(whole ? Infinity : FRAME_PIXELS_MAX * 3);
     if (this.rects.length === 0) return null;
     return this.frame(false, this.rects, this.pixels.subarray(0, this.pixelBytes));
   }
@@ -140,8 +144,8 @@ export class Display implements ScreenAdapter {
     };
   }
 
-  /** Compare the pending rows with what the browsers have and take what differs, up to a frame's worth. */
-  private takePending(): void {
+  /** Compare the pending rows with what the browsers have and take what differs, up to `budget` bytes of pixels. */
+  private takePending(budget: number): void {
     const [only] = this.layers;
     if (!only) return;
     if (this.layers.length > 1) {
@@ -157,7 +161,6 @@ export class Display implements ScreenAdapter {
     // parts: the rows that wait can lie outside the window of its last update. From where the
     // last frame stopped to the end, then from the start: rows that change all the time do not
     // keep the others waiting
-    const budget = FRAME_PIXELS_MAX * 3;
     const from = this.pendingFrom > this.pendingTop && this.pendingFrom < this.pendingBottom ? this.pendingFrom : this.pendingTop;
     const screenY = only.layer.screen_y;
     const stopped = this.takeRows(only, from - screenY, this.pendingBottom - screenY, budget);

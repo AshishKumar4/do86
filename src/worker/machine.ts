@@ -70,13 +70,18 @@ const RELOAD_INPUT_IDLE_MS = 2_000;
 const RELOAD_RETRY_MS = 3_000;
 const RELOAD_WAIT_MAX_MS = 90_000;
 
+/** The snapshot that a machine without a checkpoint continues from, by its name, or null if it boots. */
+const snapshotOf = (stored: Stored): string | null => (stored.cold ? null : stored.os);
+
 export const ACTIONS = ["save", "sleep", "reboot", "optimize"] as const;
 export type Action = (typeof ACTIONS)[number];
 
 interface Stored {
   spec: MachineSpec;
-  /** The system of the catalog that the machine was created as: the name of its snapshot. */
+  /** The system of the catalog that the machine was created as: the name of the snapshot that it can publish. */
   os: string | null;
+  /** The machine boots from its images: it does not continue from the snapshot of its system. Absent in older records. */
+  cold?: boolean;
   /** How many times the engine was loaded with a new set of modules. */
   generation: number;
   /**
@@ -157,10 +162,10 @@ export class MachineDO extends DurableObject<Env> {
   }
 
   /** Create the machine. If it exists, it stays as it is. `os`: the system of the catalog that it is. */
-  create(spec: MachineSpec, os: string | null): MachineSpec {
+  create(spec: MachineSpec, os: string | null, cold: boolean): MachineSpec {
     const existing = this.stored;
     if (existing) return existing.spec;
-    this.ctx.storage.kv.put<Stored>("machine", { spec, os, generation: 0 });
+    this.ctx.storage.kv.put<Stored>("machine", { spec, os, cold, generation: 0 });
     this.note([`created (version ${this.env.VERSION.id.slice(0, 8)})`]);
     return spec;
   }
@@ -428,7 +433,8 @@ export class MachineDO extends DurableObject<Env> {
     let now = this.machine;
     if (now.booted === undefined) {
       // Decided once: a machine that begins from a snapshot begins where another one had booted
-      const snapshot = now.os === null ? null : await readSnapshotManifest(this.env.BUCKET, snapshotFormat, now.os);
+      const from = snapshotOf(now);
+      const snapshot = from === null ? null : await readSnapshotManifest(this.env.BUCKET, snapshotFormat, from);
       now = { ...this.machine, booted: snapshot !== null };
       this.ctx.storage.kv.put<Stored>("machine", now);
     }
@@ -532,7 +538,7 @@ export class MachineDO extends DurableObject<Env> {
     await engine.report();
     const stored = this.machine;
     // A machine that has no checkpoint of its own continues from the snapshot of its kind
-    await engine.start(stored.spec, stored.generation, stored.os);
+    await engine.start(stored.spec, stored.generation, snapshotOf(stored));
     await this.started();
   }
 

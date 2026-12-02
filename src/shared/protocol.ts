@@ -7,6 +7,7 @@ const utf8 = new TextDecoder();
 /** The stats message carries these fields as 64-bit floats, in this order. */
 const ZERO_STATS = {
   uptimeSeconds: 0,
+  /** What the guest executed in the last second. One that waits for something executes little. */
   instructionsPerSecond: 0,
   /** Totals since the machine started: for a look at how the engine paces the guest. */
   instructions: 0,

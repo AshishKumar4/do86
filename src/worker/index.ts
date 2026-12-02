@@ -26,7 +26,7 @@ async function api(request: Request, env: Env, id: string, action: string | unde
       case "POST": {
         const requested = await specFromRequest(request);
         if ("error" in requested) return Response.json(requested, { status: 400 });
-        return Response.json({ spec: await machine.create(requested.spec, requested.os) });
+        return Response.json({ spec: await machine.create(requested.spec, requested.os, requested.cold) });
       }
       case "GET": {
         const info = await machine.info();

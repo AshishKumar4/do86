@@ -52,23 +52,27 @@ const machineSpec: z.ZodType<MachineSpec> = z.object({
     .optional(),
 });
 
-/** The body of the request that creates a machine: a system of the catalog or a description. */
-const creation = z.union([z.object({ os: z.string() }), z.object({ spec: machineSpec })]);
+/**
+ * The body of the request that creates a machine: a system of the catalog or a description.
+ * `snapshot: false`: the system boots from its images, not from where its snapshot was.
+ */
+const creation = z.union([z.object({ os: z.string(), snapshot: z.literal(false).optional() }), z.object({ spec: machineSpec })]);
 
 /**
- * The machine that a creation request asks for, and the system of the catalog that it is (`os`),
- * or the reason why the request is not valid.
+ * The machine that a creation request asks for, the system of the catalog that it is (`os`) and
+ * whether it boots instead of continuing from the snapshot of that system (`cold`), or the
+ * reason why the request is not valid.
  */
 export async function specFromRequest(
   request: Request,
-): Promise<{ spec: MachineSpec; os: string | null } | { error: string }> {
+): Promise<{ spec: MachineSpec; os: string | null; cold: boolean } | { error: string }> {
   const parsed = creation.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return { error: z.prettifyError(parsed.error) };
-  if ("spec" in parsed.data) return { spec: parsed.data.spec, os: null };
+  if ("spec" in parsed.data) return { spec: parsed.data.spec, os: null, cold: true };
 
   const spec = catalogSpec(parsed.data.os);
   if (!spec) return { error: `There is no system "${parsed.data.os}" in the catalog` };
-  return { spec, os: parsed.data.os };
+  return { spec, os: parsed.data.os, cold: parsed.data.snapshot === false };
 }
 
 /** The machine that a system of the catalog is, or null if there is none of that name. */

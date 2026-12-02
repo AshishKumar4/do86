@@ -274,6 +274,10 @@ export class Machine {
       disable_speaker: true,
       boot_order: BOOT_ORDER[spec.boot],
       net_device: { type: spec.network },
+      // The guest read the address of its network card when it booted. Without this, a card
+      // that is restored has a new one, and drops what is sent to the address that the guest
+      // uses: its network was dead after every restore, unless it set the card up again
+      preserve_mac_from_state_image: true,
       fda: disks.floppy,
       cdrom: disks.cdrom,
       hda: disks.disk,
@@ -326,6 +330,9 @@ export class Machine {
       { display: parts.display, clock, jit },
     );
     parts.machine = machine;
+    // Before the state is restored: a guest that was saved with an absolute pointing device
+    // says so then, and never again
+    emulator.add_listener("vmware-absolute-mouse", (absolute) => events.pointer(absolute));
 
     if (checkpoint) {
       // Setting up the emulator may have paged memory out: none of that belongs to the checkpoint
@@ -358,7 +365,6 @@ export class Machine {
     }
 
     emulator.add_listener("serial0-output-byte", (byte) => machine.serialOut.push(byte));
-    emulator.add_listener("vmware-absolute-mouse", (absolute) => events.pointer(absolute));
     emulator.add_listener("acpi-power-off", () => {
       // At once: a save that runs now must not take the guest for one that goes on
       machine.poweringOff = true;
@@ -796,7 +802,6 @@ export class Machine {
     const ram = this.cpu.ram_get_stats();
     return statsFrom({
       uptimeSeconds: this.clock.now() / 1000,
-      instructionsPerSecond: this.clock.instructionsPerSecond,
       busyShare: this.clock.busyShare,
       instructions: this.clock.instructions,
       turns: this.turns,

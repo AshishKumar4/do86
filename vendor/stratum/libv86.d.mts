@@ -207,6 +207,8 @@ export interface V86Options {
   disable_speaker: true;
   boot_order: number;
   net_device: { type: "ne2k" | "virtio" | "none" };
+  /** A network card that is restored keeps the address that it was saved with. */
+  preserve_mac_from_state_image: true;
   fda?: DiskBuffer;
   cdrom?: DiskBuffer;
   hda?: DiskBuffer;

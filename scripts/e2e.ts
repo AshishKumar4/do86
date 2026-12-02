@@ -45,13 +45,6 @@ const { values: options, positionals } = parseArgs({
 const host = positionals[0];
 if (!host) throw new Error("Usage: bun scripts/e2e.ts <host> [--os a,b] [--seconds 180] [--only boot]");
 
-/** The system of the catalog as a custom machine: such a machine has no snapshot to continue from. */
-function cold(os: string): { spec: object } {
-  const entry = CATALOG[os];
-  if (!entry) throw new Error(`There is no system ${os}`);
-  const { description: _description, group: _group, ...spec } = entry;
-  return { spec };
-}
 
 const run = crypto.randomUUID().slice(0, 6);
 const out = new URL(`../.scratch/${options.out}/`, import.meta.url).pathname;
@@ -74,6 +67,13 @@ const BOOTED: Record<
     shell?: boolean;
     /** The part of a graphical screen that is not black, at least. A desktop: 0.2, the default. */
     lit?: number;
+    /** False for a graphical system that shows no pointer. */
+    pointer?: false;
+    /**
+     * Keys for what a system asks in a graphical mode, where the test cannot read the question:
+     * one each time the screen has stood still for PROMPT_STILL_MS. Only while the system boots.
+     */
+    graphicalPrompts?: number[];
     keys?: Array<{ when: RegExp; scancode: number }>;
   }
 > = {
@@ -97,7 +97,8 @@ const BOOTED: Record<
   netbsd: { screen: /login:/ },
   freebsd: { screen: /login:/ },
   // Asks for its boot device, user, screen and mouse; each prompt shows its default in brackets
-  plan9: { graphicalWidth: 640, keys: [{ when: /\[[^\]]*\]:?\s*$/, scancode: ENTER }] },
+  // Asks for the mouse port when it has switched to graphics: the desktop comes after that
+  plan9: { graphicalWidth: 640, keys: [{ when: /\[[^\]]*\]:?\s*$/, scancode: ENTER }], graphicalPrompts: [ENTER] },
   minix: { screen: /login:/, keys: [{ when: /Choose an option/, scancode: ENTER }] },
   helenos: { graphicalWidth: 640 },
   redox: { serial: /redox login:/, keys: [{ when: /Arrow keys and enter select mode/, scancode: ENTER }] },
@@ -106,6 +107,7 @@ const BOOTED: Record<
   tilck: {
     graphicalWidth: 800,
     lit: 0.02,
+    pointer: false,
     keys: [
       { when: /b\) Boot\s+>$/, scancode: KEY_B },
       { when: /b\) Boot\s+> b$/, scancode: ENTER },
@@ -125,6 +127,8 @@ class Viewer {
   serial = "";
   stats: Stats | null = null;
   graphical = false;
+  /** The guest has an absolute pointing device: the browser tells it where the pointer is. */
+  absolutePointer = false;
   width = 0;
   height = 0;
   frames = 0;
@@ -194,6 +198,9 @@ class Viewer {
       case "stats":
         this.stats = message.stats;
         break;
+      case "pointer":
+        this.absolutePointer = message.absolute;
+        break;
       case "frame": {
         this.graphical = true;
         this.frames++;
@@ -237,6 +244,22 @@ class Viewer {
       lines.push(line.trimEnd());
     }
     return lines.join("\n").trimEnd();
+  }
+
+  /** A copy of the graphical screen, for `changedIn`. */
+  picture(): Uint8Array {
+    return this.rgb.slice();
+  }
+
+  /** Whether a pixel of a part of the screen differs from an earlier picture. The part is given in fractions of the screen. */
+  changedIn(before: Uint8Array, left: number, top: number, right: number, bottom: number): boolean {
+    if (before.length !== this.rgb.length) return true;
+    for (let y = Math.floor(top * this.height); y < Math.min(this.height, Math.ceil(bottom * this.height)); y++) {
+      const from = (y * this.width + Math.floor(left * this.width)) * 3;
+      const to = (y * this.width + Math.min(this.width, Math.ceil(right * this.width))) * 3;
+      for (let i = from; i < to; i++) if (before[i] !== this.rgb[i]) return true;
+    }
+    return false;
   }
 
   /** The fraction of the graphical screen that is not black. */
@@ -349,6 +372,41 @@ function showsBooted(viewer: Viewer, expected: Booted): boolean {
   );
 }
 
+/**
+ * Move the pointer of a graphical guest the way the browser does and see whether its screen
+ * follows: to a place, for a guest with an absolute pointing device; out of the top left
+ * corner, for one with a mouse.
+ */
+async function pointerMoves(viewer: Viewer): Promise<boolean> {
+  const SPOT = 0.06;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (viewer.absolutePointer) {
+      const at = (x: number, y: number) => viewer.send({ type: "mousePosition", x: Math.round(x * 0xffff), y: Math.round(y * 0xffff) });
+      at(0.3, 0.3);
+      await sleep(1500);
+      const before = viewer.picture();
+      at(0.6, 0.6);
+      await sleep(2500);
+      if (viewer.changedIn(before, 0.6 - SPOT, 0.6 - SPOT, 0.6 + SPOT, 0.6 + SPOT)) return true;
+    } else {
+      const by = async (dx: number, dy: number, times: number) => {
+        for (let i = 0; i < times; i++) {
+          viewer.send({ type: "mouseMove", dx, dy });
+          await sleep(30);
+        }
+      };
+      await by(-40, -40, 60);
+      await sleep(1500);
+      const before = viewer.picture();
+      await by(6, 6, 40);
+      await sleep(2500);
+      if (viewer.changedIn(before, 0, 0, SPOT, SPOT)) return true;
+    }
+  }
+  return false;
+}
+
+const PROMPT_STILL_MS = 8_000;
 /** A machine has copied its snapshot within this long. The largest, 750 MB, takes 12 s alone. */
 const COPY_SECONDS = 120;
 /** A guest is quiet when its cpu was busy for less than this share of the time, for this long. Waited for at most SETTLE_SECONDS. */
@@ -431,7 +489,7 @@ async function test(os: string): Promise<Result> {
   };
 
   try {
-    const body = options.spec ? await Bun.file(options.spec).text() : JSON.stringify(options.cold ? cold(os) : { os });
+    const body = options.spec ? await Bun.file(options.spec).text() : JSON.stringify(options.cold ? { os, snapshot: false } : { os });
     const created = await fetch(api(id), { method: "POST", body });
     if (!check("create", created.ok, `status ${created.status} ${created.ok ? "" : await created.text()}`)) {
       throw new Error("create");
@@ -442,6 +500,9 @@ async function test(os: string): Promise<Result> {
     const startedAt = Date.now();
     let keyAt = 0;
     let askedAt = 0;
+    const prompts = [...(expected.graphicalPrompts ?? [])];
+    let promptFrames = 0;
+    let stillSince = Date.now();
     let watchedAt = Date.now();
     const booted = await viewer.until(() => {
       if (options.watch && Date.now() - watchedAt > 30_000) {
@@ -458,9 +519,21 @@ async function test(os: string): Promise<Result> {
         viewer.send({ type: "key", down: true, scancode: key.scancode });
         viewer.send({ type: "key", down: false, scancode: key.scancode });
       }
+      const continued = viewer.statuses.some((status) => status.includes("loading snapshot"));
+      if (!continued && prompts.length > 0 && viewer.graphical && viewer.width >= (expected.graphicalWidth ?? 640)) {
+        if (viewer.frames !== promptFrames) {
+          promptFrames = viewer.frames;
+          stillSince = Date.now();
+        } else if (Date.now() - stillSince > PROMPT_STILL_MS) {
+          const scancode = prompts.shift() ?? ENTER;
+          viewer.send({ type: "key", down: true, scancode });
+          viewer.send({ type: "key", down: false, scancode });
+          stillSince = Date.now();
+        }
+        return false;
+      }
       // The serial port of a machine that continued from a snapshot says nothing until it is
       // asked: a new line makes its shell or its login print the prompt again
-      const continued = viewer.statuses.some((status) => status.includes("loading snapshot"));
       if (continued && expected.serial && viewer.state === "running" && Date.now() - askedAt > 5000) {
         askedAt = Date.now();
         viewer.send({ type: "serial", data: new TextEncoder().encode("\n") });
@@ -496,6 +569,10 @@ async function test(os: string): Promise<Result> {
     }
     check("clock", Math.abs(passed - real) < 2, `${passed.toFixed(1)} s passed in the machine in ${real.toFixed(1)} s`);
 
+    if (booted && viewer.graphical && expected.pointer !== false) {
+      check("pointer", await pointerMoves(viewer), viewer.absolutePointer ? "follows the position that it is told" : "follows the movement that it is told");
+    }
+
     if (booted && options.publish) await publishAndClone(viewer, id, os, expected, check);
 
     if (os === "linux" && booted && options.only !== "boot") {
@@ -527,6 +604,9 @@ async function test(os: string): Promise<Result> {
       check("restore", restored && restoring, `uptime before ${Math.round(uptimeBefore)} s; ${viewer.statuses.slice(-3).join("; ")}`);
       const mark = await viewer.shell('echo "mark-$MARK-$(cat /tmp/mark)"', new RegExp(`mark-${run}-${run}`), 20);
       check("memory after restore", mark !== null, "shell variable and file in RAM");
+      // The interface is up from before: nothing sets the network card up again
+      const again = await viewer.shell("wget -q -O - http://example.com | grep -c 'Example Domain'; echo again-$?", /again-\d+/, 40);
+      check("network after restore", again !== null && /again-0/.test(again), again?.trim().split("\n").slice(-2).join(" | ") ?? "no answer");
 
       // Load the engine again with the modules that the JIT generated
       const loop = "i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; echo loop-$i";

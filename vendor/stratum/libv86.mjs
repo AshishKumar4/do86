@@ -3556,6 +3556,9 @@ PS2.prototype.mouse_send_delta = function(delta_x, delta_y) {
     (change_x || change_y) && (this.mouse_delta_x -= change_x, this.mouse_delta_y -= change_y, this.send_mouse_packet(change_x, change_y));
   }
 };
+PS2.prototype.mouse_notify = function() {
+  this.have_mouse && this.use_mouse && this.mouse_stream_active() && this.send_mouse_packet(0, 0);
+};
 PS2.prototype.mouse_send_click = function(left, middle, right) {
   !this.have_mouse || !this.use_mouse || (this.mouse_clicks = left | right << 1 | middle << 2, this.mouse_stream_active() && this.send_mouse_packet(0, 0));
 };
@@ -3752,7 +3755,7 @@ function VMwareMouse(cpu, bus) {
     this.clip_out = data.length > CLIP_MAX ? data.subarray(0, CLIP_MAX) : data, this.clip_out_cursor = 0, this.clip_out_fresh = !0;
   }, this), this.host_pointer_locked = !1, this.rel_dx = 0, this.rel_dy = 0, this.bus.register("mouse-absolute", function(data) {
     let x = Math.max(0, Math.min(65535, Math.round(data[0] / data[2] * 65535))), y = Math.max(0, Math.min(65535, Math.round(data[1] / data[3] * 65535)));
-    x === this.last_x && y === this.last_y || (this.last_x = x, this.last_y = y, this.push_absolute(0, !0));
+    x === this.last_x && y === this.last_y || (this.last_x = x, this.last_y = y, this.push_absolute(0, !0), this.queue.length && this.cpu.devices.ps2.mouse_notify());
   }, this), this.bus.register("mouse-delta", function(data) {
     if (!this.host_pointer_locked)
       return;

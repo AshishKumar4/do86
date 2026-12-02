@@ -87,16 +87,14 @@ interface Told {
   step: number;
   effort: number;
   idle: number;
-  instructions: number;
 }
 
 export class Clock {
   /** How often the time was told. */
   ticks = 0;
   instructions = 0;
-  /** The share of the time in which the engine computed, and the speed of the guest then, from fix to fix. */
+  /** The share of the time in which the engine computed, from fix to fix. */
   busyShare = 0;
-  instructionsPerSecond = 1000 / (RATE_START * INTERPRETED_COST);
 
   /** Guest time. */
   private virtual: number;
@@ -263,7 +261,6 @@ export class Clock {
       step,
       effort: this.effort,
       idle: this.idle,
-      instructions: this.instructions,
     };
     if (call.lead > this.lead) this.lead = call.lead;
     if (step >= CAUGHT_UP_MS) {
@@ -299,7 +296,6 @@ export class Clock {
     const effort = to.effort - from.effort;
     this.busyShare = Math.min(busy / span, 1);
     if (effort <= 0 || busy < RATE_BUSY_SHARE * span) return;
-    this.instructionsPerSecond = ((to.instructions - from.instructions) / busy) * 1000;
     const rate = Math.min(Math.max(busy / effort, RATE_MIN), RATE_MAX);
     // By ratio: the rate comes back from a tenth as fast as it falls to a tenth
     this.rate *= (rate / this.rate) ** (this.measured ? RATE_GAIN : 1);

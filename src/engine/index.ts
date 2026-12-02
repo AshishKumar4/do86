@@ -75,6 +75,9 @@ export class Engine extends DurableObject<Env> {
   private frameBytesSent = 0;
   private framesPerSecond = 0;
   private frameBytesPerSecond = 0;
+  private instructionsPerSecond = 0;
+  /** The instructions that the machine had executed when the stats were last made. */
+  private instructionsSeen = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -327,10 +330,10 @@ export class Engine extends DurableObject<Env> {
     this.lastFrameAt = 0;
     this.lastStatsAt = 0;
     this.lastInputAt = this.machine.now();
-    // The screen is a new one. Viewers get it now: the first run of a machine that copies its
-    // snapshot may wait for memory
-    for (const viewer of this.viewers) viewer.stale = true;
-    this.afterTurn();
+    // The screen is a new one. Viewers get all of it now: a machine that copies its snapshot
+    // gets few turns at first, and the screen would grow band by band
+    this.machine.display.capture(true);
+    for (const viewer of this.viewers) this.showScreen(viewer, null);
   }
 
   /** Save the machine (`poweredOff`: its disks only) and stop it. Returns false if there is none. */
@@ -425,6 +428,10 @@ export class Engine extends DurableObject<Env> {
       this.framesSent = 0;
       this.frameBytesSent = 0;
       this.lastStatsAt = now;
+      const { instructions } = machine.stats();
+      // A machine that was loaded anew counts from where its checkpoint was
+      this.instructionsPerSecond = Math.max(0, instructions - this.instructionsSeen) / seconds;
+      this.instructionsSeen = instructions;
 
       const stats = this.stats();
       if (stats) {
@@ -440,6 +447,7 @@ export class Engine extends DurableObject<Env> {
     if (!this.machine) return null;
     return {
       ...this.machine.stats(),
+      instructionsPerSecond: this.instructionsPerSecond,
       framesPerSecond: this.framesPerSecond,
       frameBytesPerSecond: this.frameBytesPerSecond,
     };
