@@ -11,7 +11,11 @@ export class EngineLog extends WorkerEntrypoint<Env, { machine: string }> {
     const failures: string[] = [];
 
     for (const event of events) {
-      for (const log of event.logs) console.log(`engine ${machine}: ${JSON.stringify(log.message)}`);
+      for (const log of event.logs) {
+        console.log(`engine ${machine}: ${JSON.stringify(log.message)}`);
+        // What the engine warns of is kept with the machine: a wait that took long, for one
+        if (log.level === "warn" && Array.isArray(log.message)) failures.push(log.message.map(String).join(" "));
+      }
       for (const exception of event.exceptions) failures.push(`${exception.name}: ${exception.message}`);
       if (event.outcome !== "ok") {
         const call = event.event;

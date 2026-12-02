@@ -10,7 +10,7 @@
 // continue from, and it is replaced only when all parts of a new revision are in the bucket.
 
 import { isGroupRow } from "./ram-pages";
-import { BLOCK_SIZE, Kind, SYNC_BYTES, type BlockStore } from "./store";
+import { BLOCK_SIZE, Kind, SLOW_MS, type BlockStore } from "./store";
 
 export interface SnapshotManifest {
   revision: string;
@@ -39,8 +39,15 @@ export interface SnapshotBucket {
 // A block of zeros has length 0.
 const PART_BYTES = 4 * 1024 * 1024;
 const ENTRY_BYTES = 9;
-/** Parts are fetched this many at a time. */
-const PARTS_IN_FLIGHT = 4;
+/**
+ * An import asks for this many parts ahead of the one that it writes, and waits for the storage
+ * after this many bytes. Nothing else is in the memory of an engine then. Measured on Cloudflare
+ * on 2026-12-02 with a snapshot of 746 MB: four parts at a time and a wait after every MiB
+ * took 38 to 57 s, of which the 700 waits were 27; this takes 8 to 12 s. A wait costs 40 to
+ * 400 ms whatever was written, and 128 MiB between two were taken as well.
+ */
+const PARTS_AHEAD = 8;
+const IMPORT_SYNC_BYTES = 32 * 1024 * 1024;
 /** The kinds of blocks that a part may hold: memory, video memory, device state, four drives. */
 const KINDS = new Set<number>([Kind.ram, Kind.video, Kind.state, Kind.disk, Kind.disk + 1, Kind.disk + 2, Kind.disk + 3]);
 
@@ -96,6 +103,26 @@ export async function exportSnapshot(
   return { revision, parts, blocks, bytes };
 }
 
+/** The parts of a snapshot in their order. Those that come next are asked for while one is written. */
+async function* partsInOrder(bucket: SnapshotBucket, name: string, manifest: SnapshotManifest): AsyncGenerator<ArrayBuffer> {
+  const asked: Array<Promise<ArrayBuffer>> = [];
+  for (let next = 0; ; ) {
+    while (next < manifest.parts && asked.length < PARTS_AHEAD) {
+      const part = bucket.snapshotPart(name, manifest.revision, next++);
+      // A part that fails while an earlier one is written fails the import when its turn comes
+      part.catch(() => {});
+      asked.push(part);
+    }
+    const part = asked.shift();
+    if (!part) return;
+    const waitedAt = performance.now();
+    const buffer = await part;
+    const ms = performance.now() - waitedAt;
+    if (ms >= SLOW_MS) console.warn(`part ${next - asked.length - 1} of the snapshot ${name} came after ${Math.round(ms)} ms of waiting`);
+    yield buffer;
+  }
+}
+
 /**
  * Copy a snapshot into a store that has no checkpoint. The blocks are written like any others:
  * they count once the caller commits, and a copy that does not get that far is rolled back.
@@ -109,33 +136,28 @@ export async function importSnapshot(
   progress: (fraction: number) => void,
 ): Promise<void> {
   let blocks = 0;
-  for (let first = 0; first < manifest.parts; first += PARTS_IN_FLIGHT) {
-    const count = Math.min(PARTS_IN_FLIGHT, manifest.parts - first);
-    const fetched = await Promise.all(
-      Array.from({ length: count }, (_, i) => bucket.snapshotPart(name, manifest.revision, first + i)),
-    );
-    for (const buffer of fetched) {
-      const part = new Uint8Array(buffer);
-      const view = new DataView(buffer);
-      const blockCount = part.length >= 4 ? view.getUint32(0, true) : 0;
-      let at = 4 + blockCount * ENTRY_BYTES;
-      if (blockCount === 0 || at > part.length) throw new Error(`A part of the snapshot ${name} is damaged`);
-      for (let i = 0; i < blockCount; i++) {
-        const entry = 4 + i * ENTRY_BYTES;
-        const kind = view.getUint8(entry);
-        const length = view.getUint32(entry + 5, true);
-        const block = part.subarray(at, Math.min(at + length, part.length));
-        const sound = kind === Kind.ram ? isGroupRow(block) : length <= BLOCK_SIZE;
-        if (!KINDS.has(kind) || block.length !== length || !sound) {
-          throw new Error(`A part of the snapshot ${name} is damaged`);
-        }
-        store.write(kind, view.getUint32(entry + 1, true), block);
-        at += length;
-        blocks++;
-        if (store.unsyncedBytes >= SYNC_BYTES) await store.sync();
+  let parts = 0;
+  for await (const buffer of partsInOrder(bucket, name, manifest)) {
+    const part = new Uint8Array(buffer);
+    const view = new DataView(buffer);
+    const blockCount = part.length >= 4 ? view.getUint32(0, true) : 0;
+    let at = 4 + blockCount * ENTRY_BYTES;
+    if (blockCount === 0 || at > part.length) throw new Error(`A part of the snapshot ${name} is damaged`);
+    for (let i = 0; i < blockCount; i++) {
+      const entry = 4 + i * ENTRY_BYTES;
+      const kind = view.getUint8(entry);
+      const length = view.getUint32(entry + 5, true);
+      const block = part.subarray(at, Math.min(at + length, part.length));
+      const sound = kind === Kind.ram ? isGroupRow(block) : length <= BLOCK_SIZE;
+      if (!KINDS.has(kind) || block.length !== length || !sound) {
+        throw new Error(`A part of the snapshot ${name} is damaged`);
       }
+      store.write(kind, view.getUint32(entry + 1, true), block);
+      at += length;
+      blocks++;
+      if (store.unsyncedBytes >= IMPORT_SYNC_BYTES) await store.sync();
     }
-    progress((first + count) / manifest.parts);
+    progress(++parts / manifest.parts);
   }
   const stateBlocks = Math.ceil(manifest.stateBytes / BLOCK_SIZE);
   const hasState = Array.from({ length: stateBlocks }, (_, id) => store.has(Kind.state, id)).every(Boolean);

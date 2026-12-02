@@ -10,10 +10,19 @@
 export const BLOCK_SIZE = 65536;
 
 /**
- * Writes wait in memory until the storage has taken them, and an object that holds too many is
- * reset. Whoever writes this much waits for `sync` before it writes more.
+ * Writes wait in memory until the storage has taken them. Whoever has written this much waits
+ * for `sync` before it writes more. A wait takes 40 to 400 ms whatever was written, so a machine
+ * waits seldom: with a wait after every MiB, a checkpoint of a few MiB held the guest for a
+ * second. What bounds this is the memory of a running engine (measured 2026-12-02: an engine
+ * without a machine wrote 128 MiB between two waits).
  */
-export const SYNC_BYTES = 1024 * 1024;
+export const SYNC_BYTES = 8 * 1024 * 1024;
+/**
+ * A wait for the storage or for the bucket that takes this long is noted with the machine
+ * (console.warn, see src/worker/engine-log.ts). Now and then a machine stood still for a minute
+ * or more while it copied its snapshot, and nothing said where.
+ */
+export const SLOW_MS = 5_000;
 
 /** What a block holds. Disks follow from DISK. */
 export const Kind = { ram: 0, video: 1, state: 2, disk: 8 } as const;
@@ -152,8 +161,12 @@ export class BlockStore {
 
   /** Resolves when everything written so far is durable. */
   async sync(): Promise<void> {
+    const bytes = this.unsyncedBytes;
     this.unsyncedBytes = 0;
+    const askedAt = performance.now();
     await this.storage.sync();
+    const ms = performance.now() - askedAt;
+    if (ms >= SLOW_MS) console.warn(`the storage took ${Math.round(ms)} ms to take ${bytes} bytes`);
   }
 
   /** Forget the record of a checkpoint and all blocks of the kinds that only make sense with it. */

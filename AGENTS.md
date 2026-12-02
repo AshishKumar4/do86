@@ -29,9 +29,10 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
   free for browsers, the network and other calls.
   A machine keeps the version of the JIT pack that its engine was loaded with (`Stored.pack`),
   also when the platform resets the object: other modules are other code, and that is a new
-  isolate. To load new JIT modules the object saves the machine and restarts itself (`restart`,
-  `ctx.abort`); the browser reconnects to the object that follows. It waits for 2 s without
-  input before it does. A machine that slept wakes with the newest modules, and an object that
+  isolate. To load new JIT modules the object saves the machine, drops the engine
+  (`ctx.facets.abort`) and loads it again; the browser reconnects after about two seconds. The
+  object itself stays: after `ctx.abort` it was away for 7 s more with 500 MB of storage and 10 s
+  with 750 MB. It waits for 2 s without input before it does. A machine that slept wakes with the newest modules, and an object that
   the platform reset loads them too if the machine has generated enough since
   (`Stored.newUnits`): the engine is loaded anew then in any case.
 - **`Engine`** (`src/engine/index.ts`) runs in the facet: the emulator, its clock, its storage
@@ -76,7 +77,8 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
   of the same catalog system (`Stored.os`) with no checkpoint of its own copies it and continues
   from there. Each publication is a revision of its own; the manifest names the current one.
   `POST /api/machines/<id>/publish` with the admin token publishes; `e2e.ts --publish` does it for
-  every system that boots.
+  every system that boots, once the guest is quiet. The copy asks for eight parts ahead of the
+  one it writes: 750 MB take 8 to 12 s.
 - **What survives a deploy** (`dist/engine/manifest.json`): `id` changes with any engine change
   and is in the Worker Loader key. `snapshotFormat` is Stratum's `STATE_VERSION`, the form of
   guest RAM in the store and a digest of the BIOS files; snapshots are keyed by it. JIT packs are keyed by the media of the
@@ -129,11 +131,12 @@ Do not assume platform behaviour. These were measured; measure again before you 
   three quarters of the time: the rest of a span with sleeps is not the guest's speed. The real
   test is a cold boot of HelenOS: its GRUB menu counts down ten seconds in eight to ten, in
   steps of 0.3 to 1.7 s, and the desktop is there after 18 to 24 s.
-- **A call from the owner to the engine and back costs 2.5 to 4.5 ms.** An idle OpenBSD (a tick
-  every 10 ms) got 80 calls a second; a FreeBSD that idled at 1000 Hz got 220. When every run of
-  the cpu and every sleep of the guest was a call, a guest that computed in turns of 8 ms spent
-  a third of its time between calls, and one with a fast timer lost most of its ticks. A turn
-  is 24 ms of the guest's time now, with its runs and sleeps inside one call.
+- **A turn is almost all compute.** The tail events of an engine give the cpu time and the wall
+  time of each call (`TraceItem.cpuTime`, `wallTime`): 400 turns of a busy guest took 7752 ms of
+  cpu in 8038 ms, and 8.03 s passed between the first and the last (2026-12-02). An earlier
+  figure of 2.5 to 4.5 ms per call was measured with the owner's clock and was wrong. A turn is
+  24 ms of the guest's time, with its runs and sleeps inside one call: when every run and every
+  sleep was a call, a guest with a timer of 1000 Hz lost most of its ticks.
 - **Calls between an object and its facet starve everything else.** A loop
   `await engine.tick()` whose calls each compute for milliseconds is answered and called again
   without the platform looking at anything else: no screen, no stats, no answer to `report()`
@@ -162,9 +165,13 @@ Do not assume platform behaviour. These were measured; measure again before you 
   was generated last", 70 to 98 modules got 0, 11 and 79 hits in three generations: code of a
   boot runs once. Hence the ranking by interpreted work (see JIT above), which favours the code
   that runs all the time over the code of the moment.
-- **Compiled code is ten times as fast as interpreted.** An OpenBSD boot under Node: 77 million
-  instructions per second interpreted, 825 with the JIT. Staging interprets at about the same
-  speed, so the platform adds little. What a machine can do depends on how much of its time it
+- **Compiled code is ten to twenty times as fast as interpreted.** An OpenBSD boot under Node: 77
+  million instructions per second interpreted, 825 with the JIT. Cloudflare's cpu does about 0.6
+  of what the development machine does (a loop of dependent multiplications: 0.51 to 0.56 s
+  against 0.37 s), and V8 does optimise WebAssembly there (the first call of a benchmark took
+  1.85 s, the next ones 0.76 s). A Linux boot without any compiled code ran at 55 million
+  instructions per second of cpu time on Cloudflare and at 91 under Node; with the readers of
+  instruction bytes inlined (Stratum bd1af7f8), Node does 106. What a machine can do depends on how much of its time it
   spends in compiled code. A cold FreeBSD boot with work-ranked packs: 93 %, 90 %, 41 %, 92 %
   and 4 % interpreted in its five engine generations, login after six minutes.
 - **R2 holds what machines share**: images, snapshots and JIT packs. What one machine needs is in
@@ -183,7 +190,10 @@ Do not assume platform behaviour. These were measured; measure again before you 
   requests of the same invocation tree that wait for headers (cache writes count) holding the
   others up. A read without an answer after 10 s is asked for a second time past the cache
   (`hedged`), and the machine keeps a note of what it waited for (`reading … took …`, `the
-  cache took …`): read those notes when it happens again.
+  cache took …`): read those notes when it happens again. On 2026-12-02 one of 25 stood still
+  for 76 s at 88 % of its copy and left no such note, so it did not wait in that read. The engine
+  now warns of any wait for a part or for the storage of 5 s or more (`SLOW_MS`), and a warning
+  of the engine is kept with the machine.
 - **New code runs interpreted until the engine is loaded again.** A cold boot of a desktop Linux
   executes new code all the time and runs at 30 to 70 million instructions per second. A machine
   from a snapshot starts with the JIT modules of the boot before it.
@@ -208,8 +218,12 @@ Do not assume platform behaviour. These were measured; measure again before you 
   the measured speed of the guest; the first turn after the guest changes from fast code to slow
   code is long. The supervisor cannot time a turn: its clock is not real time in
   that loop.
-- **Storage writes need syncs.** About 10 MB of SQLite writes without `storage.sync()` reset the
-  object. Every writer syncs after 1 MiB (`SYNC_BYTES`).
+- **A wait for the storage costs 40 to 400 ms, whatever was written.** With a wait after every
+  MiB, the 439 waits of a 468 MB snapshot were 17 of its 24 s, and a checkpoint held the guest
+  for 0.7 to 1.6 s. An engine without a machine wrote 128 MiB between two waits (2026-12-02); an
+  earlier note that 10 MB without `storage.sync()` reset the object did not hold. A running
+  machine waits after 8 MiB (`SYNC_BYTES`), an import after 32, and a checkpoint holds the guest
+  for 40 to 230 ms.
 - **A facet holds about 224 MB** of wasm or JS buffers in an empty probe, and dies before 256 MB.
   An engine cannot read how much it uses. What was measured on 2026-12-01, each on machines
   with 512 MB of guest memory:
@@ -240,6 +254,15 @@ Do not assume platform behaviour. These were measured; measure again before you 
   twice their bytes when loaded and 4.6 times when compiled, before any of them was optimised
   (Node 22, 306 modules, 8 MB). The cost follows the bytes, not the number of modules: one
   module for all would save nothing.
+- **WebAssembly can wait for a promise** in an engine (2026-12-02): `WebAssembly.Suspending` and
+  `WebAssembly.promising` are there and work. An import that is `Suspending` needs a `promising`
+  call above it even when it returns a value, and JavaScript frames between the two fail
+  ("trying to suspend JS frames"). Nothing uses it yet. It is what a snapshot that is read on
+  demand would need: guest RAM is loaded inside synchronous WebAssembly.
+- **A desktop needs more compiled code than an engine holds.** When Lubuntu opened a terminal, it
+  interpreted 270 million instructions in 403 pages that had no module loaded; the 104 largest
+  of those modules are 4 MiB and cover 37 %. An engine loads 4 MiB. What such a guest does
+  depends on the interpreter.
 - **Bindings for the facet**: `ctx.exports.X({ props })`, not `ctx.exports.X`.
 - **Engine logs** reach the Worker log only through the `tails` entrypoint (`EngineLog`), and
   only when an invocation of the engine ends. `wrangler tail` drops events under load, so failed
@@ -340,12 +363,16 @@ cd ../do86 && bun scripts/vendor.ts
 ## Rules
 
 1. **Never edit `vendor/stratum/libv86.mjs` or `v86.wasm`.** Change Stratum, rebuild, vendor.
-2. **No local runtime.** Test on staging. `scripts/e2e.ts` is the test; it writes the last screen
-   of every machine to `.scratch/e2e`. Look at the screens.
+2. **No local runtime.** Develop and test on production (https://do86.dev): the owner asked for
+   that on 2026-12-02, and staging is not used. `scripts/e2e.ts` is the test; it writes the last
+   screen of every machine to `.scratch/e2e`. Look at the screens. For profiles there is a lab
+   on this machine that runs the engine under Node with SQLite, a downloaded snapshot and a
+   pack, without compilation at run time (`.scratch/lab/main.ts`, not in the repository):
+   `node --cpu-prof`, or `perf record -k mono` with `node --perf-prof` for the machine code.
 3. **Test with new machine ids.** An old machine continues from its checkpoint.
 4. **Test KolibriOS, Linux and AqeousOS after any change.** They use different paths: floppy and
    graphics; kernel, serial and network; multiboot, SATA, several cpus and paged memory. AqeousOS
    does not boot yet.
 5. **Production**: `--env production` deletes the Durable Object class of the first version with
-   all its data (migration `v2`). Deploy it only when asked.
+   all its data (migration `v2`). A deploy resets running machines to their last save.
 6. Scratch files go to `.scratch` (ignored). `/tmp` is RAM on this machine.

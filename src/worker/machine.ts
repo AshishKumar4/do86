@@ -50,14 +50,14 @@ const UNATTENDED_MS = 60_000;
 const OPTIMIZE_MIN_UNITS = 24;
 /**
  * The engine is loaded again with new JIT modules when it has interpreted this many
- * instructions of code that it had generated a module for and could not run. That is about 8 s
- * of work, which is what loading costs: a restart of a second or two, and one more by the
- * platform some seconds later, because the engine is a new isolate then. Whoever pays the price
- * of loading when he has lost as much without it never pays more than twice the best. Each
- * generation of the engine waits half as long again, up to sixteen times: code that changes
- * all the time is not worth following.
+ * instructions of code that it had generated a module for and could not run. That is about 4 s
+ * of work, which is what loading costs: the machine is away for two seconds, and for two more
+ * when the platform moves the new isolate some seconds later. Whoever pays the price of loading
+ * when he has lost as much without it never pays more than twice the best. Each generation of
+ * the engine waits half as long again, up to sixteen times: code that changes all the time is
+ * not worth following.
  */
-const RELOAD_AFTER_UNAVAILABLE = 400e6;
+const RELOAD_AFTER_UNAVAILABLE = 200e6;
 /** A guest boots for this long, by its own clock. What it runs then is the code of a boot (see Phase). */
 const BOOT_SECONDS = 900;
 const reloadAfterUnavailable = (generation: number) => RELOAD_AFTER_UNAVAILABLE * Math.min(1.5 ** generation, 16);
@@ -227,9 +227,7 @@ export class MachineDO extends DurableObject<Env> {
           await this.collectJit(stored);
           if (!(await this.gains())) break;
           if (this.running) {
-            // The alarm loads the engine again (`tend`), in a slice that begins now. That
-            // restarts this object, and the one who asked here still waits for an answer: now
-            // and then he got an error page of the platform instead
+            // The alarm loads the engine again (`tend`), in a slice that begins now
             this.reloadWantedSince = Number.NEGATIVE_INFINITY;
             this.clockRun++;
             await this.ctx.storage.setAlarm(Date.now());
@@ -590,7 +588,11 @@ export class MachineDO extends DurableObject<Env> {
     this.reloadWantedSince = null;
   }
 
-  /** Save the machine and start this object again, so that the next connection loads the engine with the current pack. */
+  /**
+   * Save the machine and load its engine anew, with the newest JIT modules. The object stays:
+   * one that restarted itself for this (`ctx.abort`) was away for seven seconds more with 500 MB
+   * of storage, ten with 750 (measured 2026-12-02).
+   */
   private async reload(): Promise<void> {
     await this.unload(this.machine, "optimizing", "Loading compiled code. Back in a few seconds.");
     // Read now: collecting the modules has written to it
@@ -602,7 +604,9 @@ export class MachineDO extends DurableObject<Env> {
       selection: undefined,
       newUnits: 0,
     });
-    this.restart("new JIT modules");
+    // The alarm loads the engine anew, with the newest modules
+    this.wanted = true;
+    await this.ctx.storage.setAlarm(Date.now());
   }
 
   /** Start this object again. The next connection finds a new object, which reads the pack anew. */

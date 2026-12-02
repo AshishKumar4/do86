@@ -54,8 +54,8 @@ const TURN_MS = 24;
 /** A run of the cpu takes this much of a turn at least: a turn has to end, whatever the guest does. */
 const RUN_MS_MIN = 0.1;
 
-/** A checkpoint is written in steps of this many blocks, each made durable before the next. */
-const SAVE_STEP_BLOCKS = SYNC_BYTES / BLOCK_SIZE;
+/** A checkpoint writes video memory in steps of this many blocks. */
+const SAVE_STEP_BLOCKS = 16;
 /**
  * Pages of guest RAM go to their rows in the store in steps of this many. Every page of a step
  * may be in another row, and a row may be 64 KiB long.
@@ -641,7 +641,7 @@ export class Machine {
       // Video memory likewise, once over: a guest that draws all the time changes it again anyway
       for (let chunks = 0; sound("running") && chunks < this.spec.videoMemoryMb * 16; chunks += SAVE_STEP_BLOCKS) {
         const done = this.cpu.video_memory_save_changed(putVideo, SAVE_STEP_BLOCKS);
-        await this.store.sync();
+        if (this.store.unsyncedBytes >= SYNC_BYTES) await this.store.sync();
         if (done) break;
       }
     }
@@ -660,12 +660,15 @@ export class Machine {
     let stateBytes = 0;
     let clockMs = this.clock.now();
     if (!poweredOff) {
+      // The guest waits: the storage is waited for only where it has to take what was written
+      // first, and once at the end
       while (!this.cpu.ram_save_changed(putRam, SAVE_STEP_PAGES)) await this.ram.drain();
       this.cpu.ram_save_low(putRam);
       await this.ram.flush();
-      await this.store.sync();
 
-      while (!this.cpu.video_memory_save_changed(putVideo, SAVE_STEP_BLOCKS)) await this.store.sync();
+      while (!this.cpu.video_memory_save_changed(putVideo, SAVE_STEP_BLOCKS)) {
+        if (this.store.unsyncedBytes >= SYNC_BYTES) await this.store.sync();
+      }
 
       const state = new Uint8Array(await this.emulator.save_state());
       // The clock goes on while the state is written: the checkpoint has the time of its devices
@@ -675,7 +678,6 @@ export class Machine {
         this.store.write(Kind.state, at / BLOCK_SIZE, state.subarray(at, at + BLOCK_SIZE));
         if (this.store.unsyncedBytes >= SYNC_BYTES) await this.store.sync();
       }
-      await this.store.sync();
     }
 
     if (!sound("saving")) return false;

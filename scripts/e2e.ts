@@ -349,18 +349,31 @@ function showsBooted(viewer: Viewer, expected: Booted): boolean {
   );
 }
 
+/** A guest is quiet when its cpu was busy for less than this share of the time, for this long. Waited for at most SETTLE_SECONDS. */
+const SETTLED_BUSY = 0.2;
+const SETTLED_MS = 15_000;
+const SETTLE_SECONDS = 240;
+
 /**
  * Publish the machine as the snapshot of its kind, then start a second machine of that kind and
  * see it continue from there.
  */
 async function publishAndClone(
+  viewer: Viewer,
   id: string,
   os: string,
   expected: Booted,
   check: (name: string, passed: boolean, detail: string) => boolean,
 ): Promise<void> {
-  // Let the system settle: what it still loads now, every machine would load again
-  await sleep(20_000);
+  // Let the system settle: what it still loads now, every machine would load again. Haiku
+  // worked for 20 s more after its desktop was there. A system that never rests is taken as it is
+  const waitedAt = Date.now();
+  let quietSince: number | null = null;
+  const settled = await viewer.until(() => {
+    quietSince = (viewer.stats?.busyShare ?? 1) < SETTLED_BUSY ? (quietSince ?? Date.now()) : null;
+    return quietSince !== null && Date.now() - quietSince >= SETTLED_MS;
+  }, SETTLE_SECONDS);
+  check("settled", true, `${settled ? "quiet" : "still busy"} after ${Math.round((Date.now() - waitedAt) / 1000)} s`);
   const publishedAt = Date.now();
   const publish = () => fetch(api(id, "publish"), { method: "POST", headers: { Authorization: `Bearer ${process.env.DO86_ADMIN_TOKEN ?? ""}` } });
   let published = await publish();
@@ -475,7 +488,7 @@ async function test(os: string): Promise<Result> {
     }
     check("clock", Math.abs(passed - real) < 2, `${passed.toFixed(1)} s passed in the machine in ${real.toFixed(1)} s`);
 
-    if (booted && options.publish) await publishAndClone(id, os, expected, check);
+    if (booted && options.publish) await publishAndClone(viewer, id, os, expected, check);
 
     if (os === "linux" && booted && options.only !== "boot") {
       const answer = await viewer.shell("echo do86-$((6*7))", /do86-42/, 20);
@@ -549,6 +562,9 @@ async function test(os: string): Promise<Result> {
     if (!info) check("resets", false, "the machine did not say whether it was reset");
     else check("resets", resets <= RESETS_TOLERATED, resets > 0 ? `the platform reset the machine ${resets} times` : "the machine was never reset");
   }
+  // What else the machine noted: a wait that took long, an invocation that failed
+  const told = failures.filter((failure) => !/^(created|owner started|restarting:)/.test(failure.slice(9)));
+  if (told.length > 0) console.log(`  ${os}: notes: ${told.join("; ").slice(0, 600)}`);
   const png = viewer.png();
   if (png) await Bun.write(`${out}${os}.png`, png);
   const result: Result = {

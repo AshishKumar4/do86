@@ -60,13 +60,18 @@ export class Disk implements DiskBuffer {
     }
     this.busy++;
     void this.fetched(start, length)
-      .then(() => this.store.sync())
+      .then(() => this.roomInStore())
       .then(
         () => done(this.assemble(start, length)),
         // The guest never gets an answer: the machine stops
         (error: Error) => this.fail(error),
       )
       .finally(() => this.finish());
+  }
+
+  /** Resolves when the store takes more writes. */
+  private async roomInStore(): Promise<void> {
+    if (this.store.unsyncedBytes >= SYNC_BYTES) await this.store.sync();
   }
 
   get_and_cache(start: number, length: number, done: (data: Uint8Array) => void): void {
@@ -99,10 +104,9 @@ export class Disk implements DiskBuffer {
     void Promise.all(partial.map((block) => this.fetchAround(block)))
       .then(async () => {
         for (let block = first; block <= last; block++) {
-          if (this.store.unsyncedBytes >= SYNC_BYTES) await this.store.sync();
+          await this.roomInStore();
           this.writeBlocks(start, copy, block, block);
         }
-        await this.store.sync();
       })
       .then(
         done,
@@ -230,7 +234,7 @@ export class Disk implements DiskBuffer {
       .then(async (data) => {
         const padded = new Uint8Array(BLOCK_SIZE);
         for (let i = 0; i < count; i++) {
-          if (this.store.unsyncedBytes >= SYNC_BYTES) await this.store.sync();
+          await this.roomInStore();
           // The guest may have written a whole block while the image was read
           if (this.store.has(this.kind, first + i)) continue;
           const bytes = data.subarray(i * BLOCK_SIZE, (i + 1) * BLOCK_SIZE);
