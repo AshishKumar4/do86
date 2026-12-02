@@ -5,7 +5,7 @@
 
 import { createHash } from "node:crypto";
 import type { JitModules } from "../../vendor/stratum/libv86.mjs";
-import { bytes, entryPoints, modules } from "./jit-modules.js";
+import { bytes, entryPoints, modules, ranBytesMax } from "./jit-modules.js";
 
 /** A module that the JIT generated, and what it was generated from. */
 export interface JitUnit {
@@ -37,15 +37,11 @@ export interface JitReport {
 }
 
 /**
- * The loaded modules that have run in this isolate may have this size in all. A module costs
- * memory when it has run: the platform compiles it then, at several times its size, and keeps
- * that as long as the isolate lives, also when the engine in it is started again. So an engine
- * can load far more than it may run, and what it runs is what its machine needs. Measured on
- * 2026-12-02 with desktops in use for 15 minutes: with up to 6.7 MiB that had run, none of
- * eight engines ended as `exceededMemory`. A module over the limit counts as not found: its
- * code is interpreted, and the worker loads the engine anew when that has cost enough.
+ * The loaded modules that have run in this isolate may have `ranBytesMax` in all (the worker
+ * says how much: RAN_BYTES_MAX in worker/jit-pack.ts). What the platform compiled for a module
+ * stays as long as the isolate lives, also when the engine in it is started again. A module
+ * over the limit counts as not found: its code is interpreted.
  */
-const RAN_BYTES_MAX = 8 * 1024 * 1024;
 /** The hashes of the loaded modules that have run in this isolate, and their size. */
 const ran = new Set<string>();
 let ranBytes = 0;
@@ -62,7 +58,7 @@ export class Jit implements JitModules {
   }
   hits = 0;
   misses = 0;
-  /** How many times a loaded module was not run because of RAN_BYTES_MAX. */
+  /** How many times a loaded module was not run because of ranBytesMax. */
   overLimit = 0;
 
   private readonly known = new Map<number, Map<number, Uint16Array>>();
@@ -92,7 +88,7 @@ export class Jit implements JitModules {
   ): WebAssembly.Module | undefined {
     const hash = createHash("sha256").update(code).digest("hex");
     const found = modules.get(hash);
-    if (found && (ran.has(hash) || ranBytes + found.bytes <= RAN_BYTES_MAX)) {
+    if (found && (ran.has(hash) || ranBytes + found.bytes <= ranBytesMax)) {
       this.hits++;
       this.used.add(hash);
       if (!ran.has(hash)) {

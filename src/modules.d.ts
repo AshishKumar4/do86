@@ -35,6 +35,8 @@ declare module "*/jit-modules.js" {
   export const entryPoints: ReadonlyArray<readonly [keyLow: number, keyHigh: number, offsets: readonly number[]]>;
   /** The size of all of them as WebAssembly. One that has run takes several times its size in memory. */
   export const bytes: number;
+  /** How much of them may run in one isolate, as WebAssembly. */
+  export const ranBytesMax: number;
 }
 
 declare namespace Cloudflare {

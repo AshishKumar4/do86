@@ -21,17 +21,26 @@ import type { MachineSpec } from "../shared/catalog";
  */
 const MAX_PACK_BYTES = 24 * 1024 * 1024;
 /**
- * An engine loads this much of it: all of it. A module that is loaded costs almost nothing
- * until it runs (the platform compiles it then), and one that has run stays in memory at
- * several times its size. Measured on 2026-12-02: an engine with 8 MiB loaded and none of it
- * run held as much more memory as one without modules, 130 to 140 MB. Four desktops in use for
- * 15 minutes, two machines each: with 8 MiB loaded they ran 3.7 to 6.7 MiB of it and none
- * ended as `exceededMemory`; they interpreted 8 to 30 % of their instructions, against 12 to
- * 40 % with 4 MiB, and ReactOS loaded its engine once, not three times. On 2026-12-01, with
- * snapshots that were copied whole before a machine started, three of five Slax desktops with
- * 8 MiB had ended as `exceededMemory` within ten minutes.
+ * An engine loads this much of it: the modules that are worth most. Measured on 2026-12-02:
+ * - With 8 MiB loaded (300 modules), four desktops in use for 15 minutes ran 3.7 to 6.7 MiB of
+ *   it and none of eight engines ended as `exceededMemory`; they interpreted 8 to 30 % of their
+ *   instructions, against 12 to 40 % with 4 MiB.
+ * - With 24 MiB loaded (750 modules), every engine of antiX and Lubuntu and most of Slax ended
+ *   as `exceededMemory` again and again, 18 to 30 times in 13 minutes, also those that had run
+ *   less than a megabyte of it. Haiku with 12 to 16 MiB did not. So a loaded module is not
+ *   free: an engine without a guest took 48 MiB of them, one with a full pool that copies its
+ *   snapshot does not take 24.
  */
-const LOADED_BYTES = MAX_PACK_BYTES;
+const LOADED_BYTES = 8 * 1024 * 1024;
+/**
+ * The loaded modules that have run in one isolate may have this size in all. A module costs
+ * memory when it has run: the platform compiles it then, at several times its size, and keeps
+ * that. So an engine can load far more than it may run, and what it runs is what its machine
+ * needs. Measured on 2026-12-02 with desktops in use for 15 minutes: with up to 6.7 MiB that
+ * had run, none of eight engines ended as `exceededMemory`. A module over the limit is
+ * interpreted, and the engine is loaded anew, in a new isolate, when that has cost enough.
+ */
+export const RAN_BYTES_MAX = 8 * 1024 * 1024;
 
 /**
  * The objects of all machines share one isolate and its 128 MB. A pack is up to MAX_PACK_BYTES
@@ -342,7 +351,7 @@ function loadedUnits<Unit extends IndexEntry>(units: Unit[], phase: Phase): Unit
   return chosen(units, forBoot, BOOT_BYTES, LOADED_BYTES).sort((a, b) => (a.hash < b.hash ? -1 : 1));
 }
 
-export function packModules(pack: Pack, phase: Phase): Record<string, WorkerLoaderModule> {
+export function packModules(pack: Pack, phase: Phase, ranBytesMax = RAN_BYTES_MAX): Record<string, WorkerLoaderModule> {
   const modules: Record<string, WorkerLoaderModule> = {};
   const imports: string[] = [];
   const entries: string[] = [];
@@ -361,6 +370,7 @@ export function packModules(pack: Pack, phase: Phase): Record<string, WorkerLoad
       `export const modules = new Map([${entries.join(",")}]);`,
       `export const entryPoints = ${JSON.stringify(entryPoints)};`,
       `export const bytes = ${units.reduce((sum, unit) => sum + unit.length, 0)};`,
+      `export const ranBytesMax = ${ranBytesMax};`,
     ].join("\n"),
   };
   return modules;
