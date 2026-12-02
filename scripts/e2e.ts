@@ -69,6 +69,8 @@ const BOOTED: Record<
     lit?: number;
     /** False for a graphical system that shows no pointer. */
     pointer?: false;
+    /** The system never comes to rest: it is published while it is busy. */
+    restless?: true;
     /**
      * Keys for what a system asks in a graphical mode, where the test cannot read the question:
      * one each time the screen has stood still for PROMPT_STILL_MS. Only while the system boots.
@@ -81,7 +83,7 @@ const BOOTED: Record<
   linux: { serial: /~% $/, shell: true },
   freedos: { screen: /A:\\>|FreeDOS/ },
   // The prompt of its shell on the screen: a machine from a snapshot prints nothing else again
-  aqeous: { screen: />\s*$/ },
+  aqeous: { screen: />\s*$/, restless: true },
   reactos: { graphicalWidth: 640 },
   haiku: { graphicalWidth: 640, keys: [{ when: /Select an OS from the menu/, scancode: ENTER }] },
   serenity: { graphicalWidth: 640 },
@@ -409,7 +411,7 @@ async function pointerMoves(viewer: Viewer): Promise<boolean> {
 const PROMPT_STILL_MS = 8_000;
 /** A machine has copied its snapshot within this long. The largest, 750 MB, takes 12 s alone. */
 const COPY_SECONDS = 120;
-/** A guest is quiet when its cpu was busy for less than this share of the time, for this long. Waited for at most SETTLE_SECONDS. */
+/** A guest is quiet when its cpu was busy for less than this share of the time, for this long. Waited for SETTLE_SECONDS at least. */
 const SETTLED_BUSY = 0.2;
 const SETTLED_MS = 15_000;
 const SETTLE_SECONDS = 240;
@@ -424,16 +426,20 @@ async function publishAndClone(
   os: string,
   expected: Booted,
   check: (name: string, passed: boolean, detail: string) => boolean,
+  settleSeconds: number,
 ): Promise<void> {
   // Let the system settle: what it still loads now, every machine would load again. Haiku
-  // worked for 20 s more after its desktop was there. A system that never rests is taken as it is
+  // worked for 20 s more after its desktop was there. A system that is still busy is not
+  // published: what looked like its desktop was a picture that it shows while it boots. On
+  // 2026-12-02 that published Lubuntu at its splash screen and Slax at a spinner
   const waitedAt = Date.now();
   let quietSince: number | null = null;
   const settled = await viewer.until(() => {
     quietSince = (viewer.stats?.busyShare ?? 1) < SETTLED_BUSY ? (quietSince ?? Date.now()) : null;
     return quietSince !== null && Date.now() - quietSince >= SETTLED_MS;
-  }, SETTLE_SECONDS);
-  check("settled", true, `${settled ? "quiet" : "still busy"} after ${Math.round((Date.now() - waitedAt) / 1000)} s`);
+  }, settleSeconds);
+  const waited = `after ${Math.round((Date.now() - waitedAt) / 1000)} s`;
+  if (!check("settled", settled || expected.restless === true, settled ? `quiet ${waited}` : `still busy ${waited}${expected.restless ? "" : ": not published"}`)) return;
   const publishedAt = Date.now();
   const publish = () => fetch(api(id, "publish"), { method: "POST", headers: { Authorization: `Bearer ${process.env.DO86_ADMIN_TOKEN ?? ""}` } });
   let published = await publish();
@@ -573,7 +579,9 @@ async function test(os: string): Promise<Result> {
       check("pointer", await pointerMoves(viewer), viewer.absolutePointer ? "follows the position that it is told" : "follows the movement that it is told");
     }
 
-    if (booted && options.publish) await publishAndClone(viewer, id, os, expected, check);
+    // A system gets the rest of the time that it had to boot to come to rest
+    const settleSeconds = Math.max(SETTLE_SECONDS, bootSeconds - (Date.now() - startedAt) / 1000);
+    if (booted && options.publish) await publishAndClone(viewer, id, os, expected, check, settleSeconds);
 
     if (os === "linux" && booted && options.only !== "boot") {
       const answer = await viewer.shell("echo do86-$((6*7))", /do86-42/, 20);
