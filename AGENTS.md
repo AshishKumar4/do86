@@ -49,18 +49,25 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
   modules of earlier runs by SHA-256 (`src/engine/jit.ts`); the supervisor keeps them per kind of
   machine in R2 (`src/worker/jit-pack.ts`) and reloads the engine with them (`generation`) when
   the engine has interpreted about 8 s worth of code that it had generated a module for and
-  could not run (`RELOAD_AFTER_UNAVAILABLE`, Stratum `get_unavailable_work`), and the newest
-  version would give it other modules than it has (`PackVersion.selection`). A pack has
+  could not run (`RELOAD_AFTER_UNAVAILABLE`, Stratum `get_unavailable_work`), and it would
+  get other modules than it has (`MachineDO.gains`, `selection`). A pack has
   versions that do not change, one per update, and a pointer to the newest. The bucket keeps a
   version for a day after another became the newest. A pack keeps 24 MiB (`MAX_PACK_BYTES`) and
   ranks its modules for that: Stratum says how many instructions were interpreted in a page
-  before its module was generated, the pack adds that to the module's `work`, and halves the
-  work of a module that a machine neither ran nor missed since its last report. The modules
-  with the most work per byte stay; a second ranking, `boot`, does not fade: a boot runs the
-  same code every time and runs it once. An engine loads the whole pack, and may run 8 MiB of
-  it (`RAN_BYTES_MAX` in `src/engine/jit.ts`): a loaded module costs memory only when it has
-  run (see Platform facts), so each machine runs the modules that it needs, and one that
-  needs more than the limit is loaded anew, in a new isolate, when that pays. A pack is keyed by
+  before its module was generated, and the pack adds that to the module's `work`. Work halves
+  in three days (`WORK_HALF_LIFE_MS`). A second ranking, `boot`, does not fade and is all that
+  a report of a booting machine adds to: a boot runs the same code every time and runs it
+  once. An engine loads 4 MiB (`LOADED_BYTES`), chosen for its machine (`loadedUnits`): what
+  the machine itself missed or ran of late (`Needs`, kept in the object as `jit-tally` and,
+  for each generation of the engine, `jit-needs`), then what is worth most in general, and of
+  the modules of one page only one. An engine runs nearly all of what is chosen for it, so
+  the size is what its memory bears (see Platform facts), and one that still ends as
+  `exceededMemory` twice goes on without modules (`MachineDO.outOfMemory`). Until 2026-12-02 work
+  halved with every report that had not needed a module, and every machine got the same
+  8 MiB: a pack held what the last two or three machines had done. When Lubuntu opened a
+  terminal, what its engine had loaded covered 9 % of the work that it interpreted; the best
+  8 MiB for it cover 89 %, and with those the terminal was there after 16 to 18 s, not after
+  27 to 54 (three machines each). A pack is keyed by
   the media of the machine, not by the build of the emulator: a module is used only where the
   JIT generates the same bytes again. Stratum keeps that true from build to build: everything
   that generated code refers to has a fixed address (`global_pointers.rs`). Until 2026-12-01
@@ -209,17 +216,28 @@ Do not assume platform behaviour. These were measured; measure again before you 
 - **A read from R2 fails now and then** ("We encountered an internal error. Please try again.
   (10001)"). One such answer ended a machine in the middle of its boot. Reads of images and
   snapshots are tried four times (`retried` in `src/shared/retry.ts`).
-- **A read from the bucket can stall for minutes.** Two of twelve machines that started from
-  snapshots at once each waited 156 s and 212 s for one group of four parts, then went on at
-  the usual second per group; fifteen machines a few minutes later had no stall. The platform
-  sets no time limit on a subrequest. Not explained: the bucket, the cache lookup, or six
-  requests of the same invocation tree that wait for headers (cache writes count) holding the
-  others up. A read without an answer after 10 s is asked for a second time past the cache
-  (`hedged`), and the machine keeps a note of what it waited for (`reading … took …`, `the
-  cache took …`): read those notes when it happens again. On 2026-12-02 one of 25 stood still
-  for 76 s at 88 % of its copy and left no such note, so it did not wait in that read. The engine
-  now warns of any wait for a part or for the storage of 5 s or more (`SLOW_MS`), and a warning
-  of the engine is kept with the machine.
+- **The first read of the bucket after a cache miss gets no answer.** Seen first as two of
+  twelve machines that waited 156 s and 212 s for a group of parts, and explained on
+  2026-12-02, when every start from a snapshot took 75 to 150 s and more. In `readUnchanging`,
+  a part that the cache did not have was asked of the bucket, and that request never answered
+  (kept alive for the 30 s that the platform gives, it neither answered nor failed); a second
+  request for the same part, sent later from the same invocation, answered in 0.15 s. It was
+  so for 10 of 10, 11 of 11, 18 of 18 and 27 of 27 misses of four machines, whether the bucket
+  was asked after the cache or beside it. Without the cache lookup, 5 of 80 reads hung, on
+  other parts each time. Through R2's API the same parts came in 1.5 s. A part costs the
+  whole wait, because a copy writes its parts in order. And there are always misses: the cache
+  of a data centre fills node by node (a part that was just given to it is there when the
+  same invocation asks again, and not for the next machine), so the same 17 of Haiku's 111
+  parts missed on five starts in a row. Why the platform loses the request is not known. A
+  read is asked for a second time after 0.3 s (`HEDGE_MS`, `hedged`), the first answer counts;
+  the machine keeps a note of a read that took 10 s (`reading … took …`, `the cache took …`).
+  Six machines at once then answered after 9 to 17 s. The 0.3 s are for the answer, which
+  comes before the content: waiting that long for the content asked for every pack twice,
+  and two packs of 24 MiB do not fit the memory that all objects share. Content can stall too
+  (a pack whose bucket had answered in 19 ms took 213 s to arrive): content that has not come
+  after 10 s is read again. The engine warns of any wait for a
+  part or for the storage of 5 s or more (`SLOW_MS` in `store.ts`), and a warning of the
+  engine is kept with the machine.
 - **New code runs interpreted until the engine is loaded again.** A cold boot of a desktop Linux
   executes new code all the time and runs at 30 to 70 million instructions per second. A machine
   from a snapshot starts with the JIT modules of the boot before it.
@@ -260,14 +278,21 @@ Do not assume platform behaviour. These were measured; measure again before you 
     desktops from a snapshot ended as `exceededMemory` within ten minutes, up to six times each.
     With 4, 3 and 2 MiB none of four, four and three did; nor a Lubuntu and a SerenityOS with
     4 MiB, nor three antiX with 8.
-  - Measured again on 2026-12-02, with snapshots that are copied behind the machine: a module
-    that is loaded and never runs is free. An engine with 8 MiB of unused modules held as much
-    more memory as one without, 130 to 140 MB (a FreeDOS that touches little of its pool). The
-    platform compiles a module when it first runs and keeps that. Four desktops in use for 15
-    minutes with 8 MiB loaded ran 3.7 to 6.7 MiB of it; none of eight ended as
-    `exceededMemory`. So the bound is on what has run (`RAN_BYTES_MAX`), not on what is
-    loaded; the page shows both under Stats. While a snapshot is copied, an engine has 30 to
-    40 MB to spare, not 130.
+  - Measured again on 2026-12-02, with snapshots that are copied behind the machine. An engine
+    without a guest to speak of (FreeDOS) held 130 to 140 MB more with 8 MiB of unused modules
+    as without: there, a module that never runs costs nothing that can be measured. Four
+    desktops in use for 15 minutes with 8 MiB loaded ran 3.7 to 6.7 MiB of it, and none of
+    eight ended as `exceededMemory`. With 24 MiB loaded, every engine of antiX and Lubuntu and
+    most of Slax did, 18 to 30 times in 13 minutes, mostly while the snapshot was copied and
+    also with less than a megabyte run: for a machine with a full pool, a loaded module is
+    not free. An engine has 30 to 40 MB to spare while it copies its snapshot and 66 to 75
+    after. The page shows what is loaded and what has run under Stats.
+  - With modules chosen for the machine, an engine runs all that it loads within a minute of
+    use. Lubuntu, Slax and antiX in use, two machines for each size: with 4 MiB no engine
+    ended as `exceededMemory`; with 5 MiB one Lubuntu did three times in nine minutes; with 6
+    and with 8 MiB, Lubuntu and Slax did every 34 s without end, because an engine that is
+    started again gets the same modules. So what an engine can run is between 4 and 5 MiB,
+    each MiB costing about ten of memory.
   - The loader took an engine with 48 MiB of modules (2000 of them) and not one with 64: the
     machine then starts without modules ("the engine did not load with its JIT modules").
   A larger pool leaves less for modules that run, and the reverse.
@@ -309,6 +334,27 @@ Do not assume platform behaviour. These were measured; measure again before you 
   `device_raise_irq`, called by a timer in JavaScript, and six of 25 systems failed at once with
   that error. The main loop costs nothing more for it: 106.4 against 105.7 million interpreted
   instructions per second under Node 25.
+- **Where the time of a desktop goes** (2026-12-02, Lubuntu in use, a least-squares fit of
+  the cpu time of each turn against what the turn did, 18 samples of 1500 turns):
+  interpreting about 60 % (30 ms per million instructions, 33 million a second), loading RAM
+  pages about 10 % (0.1 ms each, 15 000 of them for one terminal), compiled code about 8 %
+  (3 to 8 ms per million while modules are fresh, 1 to 2 when they are hot), generating
+  modules that are not found about 5 % (1 to 2.5 ms each), starting a module that is found
+  1 to 8 ms, the rest about 15 %. More than half of the instructions of an application that
+  starts are interpreted. The interpreter is in the optimised tier of V8 from the first
+  seconds of an engine; the platform's cpu does 0.45 of what the development machine does
+  with it. Loading the engine anew neither helped nor hurt as long as it got the same kind of
+  modules: six rounds of the same use took 235 s with it and 241 s without (three machines
+  each).
+- **What was tried against the size of modules and dropped**: generated code that calls the
+  emulator for every memory access instead of looking the address up first. Modules were
+  28 % smaller and a terminal took 7 s instead of 5.5 under Node
+  (`.scratch/compact-memory-access.patch` in Stratum). Generating a page from exactly the
+  entry points of the stored module found three more modules of 274.
+- **The same image elsewhere**: QEMU without hardware virtualisation, on one core of the
+  development machine, boots Lubuntu to its desktop in 165 s and opens a terminal in 2.8 s.
+  The engine under Node: about 900 s and 5.5 to 7 s. On the platform: 30 minutes and more,
+  and 16 to 30 s.
 - **A desktop needs more compiled code than an engine holds.** When Lubuntu opened a terminal, it
   interpreted 270 million instructions in 403 pages that had no module loaded; the 104 largest
   of those modules are 4 MiB and cover 37 %. With 4 MiB loaded, desktops in use interpreted 12

@@ -13,6 +13,7 @@ import {
   type Stats,
 } from "../shared/protocol";
 import type { JitReport, JitUnit } from "./jit";
+import { selection } from "./jit-modules.js";
 import type { ImageBucket } from "./media";
 import type { SnapshotBucket, SnapshotManifest } from "./snapshot";
 import { Machine, STANDING_MS } from "./vm";
@@ -34,6 +35,8 @@ export interface Report {
   /** How long no keyboard, mouse or serial input has come in, in milliseconds. */
   inputIdleMs: number;
   stats: Stats | null;
+  /** The name of the JIT modules that the engine is loaded with (see `selection` in worker/jit-pack.ts). */
+  jitSelection: string;
 }
 
 const FRAME_INTERVAL_MS = 1000 / 30;
@@ -149,6 +152,7 @@ export class Engine extends DurableObject<Env> {
       // Keys that still wait for the guest are input that goes on
       inputIdleMs: this.machine && !this.machine.typing ? this.machine.now() - this.lastInputAt : 0,
       stats: this.stats(),
+      jitSelection: selection,
     };
   }
 

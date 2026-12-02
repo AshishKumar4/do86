@@ -7,6 +7,9 @@
 //
 // A module is used only where the JIT generates exactly its bytes again, so a pack can hold
 // modules of any origin. Their hashes are computed here, never taken from the machine.
+//
+// An engine holds a third of a pack. Which third is decided for each machine: first what the
+// machine itself needed of late (Needs), then what machines of its kind need in general.
 
 import { z } from "zod";
 import type { JitReport } from "../engine";
@@ -15,32 +18,24 @@ import { readUnchanging, type Reader } from "./unchanging";
 import type { MachineSpec } from "../shared/catalog";
 
 /**
- * A pack keeps this much: the modules that are worth most for their size. An engine took 48 MiB
- * of modules and not 64 (2026-12-02), and what it loads costs it almost nothing: what it may
- * run is bounded in the engine (RAN_BYTES_MAX in engine/jit.ts).
+ * A pack keeps this much: the modules that are worth most for their size. Every machine draws
+ * its own share from it (see `loadedUnits`).
  */
 const MAX_PACK_BYTES = 24 * 1024 * 1024;
 /**
- * An engine loads this much of it: the modules that are worth most. Measured on 2026-12-02:
- * - With 8 MiB loaded (300 modules), four desktops in use for 15 minutes ran 3.7 to 6.7 MiB of
- *   it and none of eight engines ended as `exceededMemory`; they interpreted 8 to 30 % of their
- *   instructions, against 12 to 40 % with 4 MiB.
- * - With 24 MiB loaded (750 modules), every engine of antiX and Lubuntu and most of Slax ended
- *   as `exceededMemory` again and again, 18 to 30 times in 13 minutes, also those that had run
- *   less than a megabyte of it. Haiku with 12 to 16 MiB did not. So a loaded module is not
- *   free: an engine without a guest took 48 MiB of them, one with a full pool that copies its
- *   snapshot does not take 24.
+ * An engine loads this much of it. A module that has run stays in the memory of its isolate at
+ * several times its size, and an engine runs most of what it loads, because the modules are
+ * chosen for its machine. Measured on 2026-12-02 with Lubuntu, Slax and antiX desktops in use,
+ * two machines of each for every size, their engines loaded anew with what they needed:
+ * - 4 MiB: no engine ended as `exceededMemory`.
+ * - 5 MiB: one Lubuntu of two did, three times in nine minutes.
+ * - 6 MiB: both Lubuntu and both Slax did again and again, every 34 s. So did three of four
+ *   Lubuntu with 8 MiB, 13 to 18 times in five minutes.
+ * Before the modules were chosen for the machine, engines with 8 MiB loaded ran 3.7 to 6.7 MiB
+ * of them in 15 minutes and none of eight ended so; with 24 MiB loaded, every engine of antiX
+ * and Lubuntu did while it copied its snapshot.
  */
-const LOADED_BYTES = 8 * 1024 * 1024;
-/**
- * The loaded modules that have run in one isolate may have this size in all. A module costs
- * memory when it has run: the platform compiles it then, at several times its size, and keeps
- * that. So an engine can load far more than it may run, and what it runs is what its machine
- * needs. Measured on 2026-12-02 with desktops in use for 15 minutes: with up to 6.7 MiB that
- * had run, none of eight engines ended as `exceededMemory`. A module over the limit is
- * interpreted, and the engine is loaded anew, in a new isolate, when that has cost enough.
- */
-export const RAN_BYTES_MAX = 8 * 1024 * 1024;
+const LOADED_BYTES = 4 * 1024 * 1024;
 
 /**
  * The objects of all machines share one isolate and its 128 MB. A pack is up to MAX_PACK_BYTES
@@ -72,8 +67,8 @@ const indexEntry = z.object({
   entryPoints: z.array(z.number()),
   length: z.number(),
   /**
-   * What the module is worth: the instructions that machines interpreted because they did not
-   * have it loaded, less with every report of a machine that did not need it (see updatePack).
+   * What the module is worth to a machine that runs: the instructions that such machines
+   * interpreted because they did not have it loaded. It fades with time (WORK_HALF_LIFE_MS).
    */
   work: z.number(),
   /**
@@ -103,13 +98,49 @@ export const NO_PACK = "none";
  */
 export type Phase = "boot" | "run";
 
-/** A version of a pack, and a name for the modules that an engine loads from it in each phase. */
-export interface PackVersion {
-  version: string;
-  /** Two versions with the same selection give an engine the same modules. */
-  selections: Record<Phase, string>;
+/**
+ * What one machine needed of late, by the hash of the module: the instructions that it
+ * interpreted for lack of the module, or 0 for a loaded module that it ran.
+ */
+export type Needs = Array<[hash: string, instructions: number]>;
+/** The needs of a machine while an engine runs it. `seen`: what that engine ran or missed. */
+export interface Tally {
+  needs: Needs;
+  seen: string[];
 }
-const NO_VERSION: PackVersion = { version: NO_PACK, selections: { boot: "", run: "" } };
+export const NO_TALLY: Tally = { needs: [], seen: [] };
+/** A machine remembers this many modules, the ones that it missed most. */
+const NEEDS_MAX = 1500;
+/** What an engine neither ran nor missed is needed half as much by the next, and forgotten under NEED_MIN instructions. */
+const NOT_SEEN = 0.5;
+const NEED_MIN = 100_000;
+
+const mostNeeded = (a: Needs[number], b: Needs[number]) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1);
+
+/** The tally with the report of the engine in it. */
+export function tallied(tally: Tally, report: JitReport): Tally {
+  const needs = new Map(tally.needs);
+  const seen = new Set(tally.seen);
+  for (const hash of report.used) {
+    needs.set(hash, needs.get(hash) ?? 0);
+    seen.add(hash);
+  }
+  for (const { hash, instructions } of report.interpreted) {
+    needs.set(hash, (needs.get(hash) ?? 0) + instructions);
+    seen.add(hash);
+  }
+  const kept = [...needs].sort(mostNeeded).slice(0, NEEDS_MAX);
+  return { needs: kept, seen: kept.map(([hash]) => hash).filter((hash) => seen.has(hash)) };
+}
+
+/** The needs that the next engine of the machine is loaded with. */
+export function needsOf(tally: Tally): Needs {
+  const seen = new Set(tally.seen);
+  return tally.needs
+    .map(([hash, instructions]): Needs[number] => [hash, seen.has(hash) ? instructions : instructions * NOT_SEEN])
+    .filter(([hash, instructions]) => seen.has(hash) || instructions >= NEED_MIN)
+    .sort(mostNeeded);
+}
 
 async function sha256(data: Uint8Array | string): Promise<string> {
   const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
@@ -136,7 +167,8 @@ const versionKey = (key: string, version: string) => `${key}/${version}.pack`;
 /** The object that names the newest version, and the ones before it that are still kept. */
 const newest = z.object({
   version: z.string(),
-  selections: z.object({ boot: z.string(), run: z.string() }),
+  /** When the version was written: what its modules are worth fades from then on. 0 in a pointer of an older worker. */
+  at: z.number().default(0),
   superseded: z.array(z.object({ version: z.string(), at: z.number() })),
 });
 type Newest = z.infer<typeof newest>;
@@ -147,10 +179,9 @@ async function readNewest(bucket: R2Bucket, key: string): Promise<(Newest & { et
     return object ? { text: await object.text(), etag: object.etag } : null;
   });
   if (!read) return null;
-  // A pointer that an older worker wrote names nothing that this one can load. It is replaced
-  // by the next update
+  // A pointer that is not one names nothing that can be loaded. It is replaced by the next update
   const pointer = newest.safeParse(JSON.parse(read.text));
-  return { ...(pointer.success ? pointer.data : { ...NO_VERSION, superseded: [] }), etag: read.etag };
+  return { ...(pointer.success ? pointer.data : { version: NO_PACK, at: 0, superseded: [] }), etag: read.etag };
 }
 
 // The object: the length of the index as 4 bytes, the index as JSON, the code of all units
@@ -183,11 +214,10 @@ function encode(units: Pack["units"]): Uint8Array<ArrayBuffer> {
 }
 
 /** The newest version of the pack that is in the bucket. */
-export async function newestVersion(bucket: R2Bucket, key: string): Promise<PackVersion> {
+export async function newestVersion(bucket: R2Bucket, key: string): Promise<string> {
   const head = await readNewest(bucket, key);
-  if (!head || head.version === NO_PACK) return NO_VERSION;
-  if (!(await retried(() => bucket.head(versionKey(key, head.version))))) return NO_VERSION;
-  return { version: head.version, selections: head.selections };
+  if (!head || head.version === NO_PACK) return NO_PACK;
+  return (await retried(() => bucket.head(versionKey(key, head.version)))) ? head.version : NO_PACK;
 }
 
 /**
@@ -202,11 +232,13 @@ export async function readPack(bucket: R2Bucket, key: string, version: string, r
 }
 
 /**
- * A module that a machine neither ran nor missed since its last report is worth this much of
- * what it was. Code of a boot runs once: after three reports it has made room for the code that
- * the machine runs all the time.
+ * What a module is worth halves in this time. Until 2026-12-02 it halved with every report of a
+ * machine that had not needed the module. A pack then held what the last two or three machines
+ * had done: when Lubuntu opened a terminal, the 8 MiB that an engine loaded covered 9 % of the
+ * work that it interpreted, and the 8 MiB that fit that best, 89 %. With those loaded, the
+ * terminal was there after 16 to 18 s, not after 27 to 54.
  */
-const UNNEEDED = 0.5;
+const WORK_HALF_LIFE_MS = 3 * 24 * 3600 * 1000;
 
 /**
  * What a module was generated from: the page (its key) and the entry points into it. The
@@ -232,20 +264,25 @@ function byBoot(a: IndexEntry, b: IndexEntry): number {
 
 const passedOver = (unit: IndexEntry) => unit.passedOver >= PASSED_OVER;
 
-/** Up to `bootBytes` from `forBoot` in its order, then the modules that are worth most, `bytes` in all. */
-function chosen<Unit extends IndexEntry>(units: Unit[], forBoot: Unit[], bootBytes: number, bytes: number): Unit[] {
-  const taken = new Set<Unit>();
+/** The page that a module is code of. Two modules of one page are two sets of entry points into it. */
+const page = (unit: IndexEntry) => `${unit.keyHigh}:${unit.keyLow}`;
+
+/**
+ * Modules from each list in its order, until what is taken in all has the size that goes with
+ * the list. Of the modules that `name` gives the same name, the first only.
+ */
+function chosen<Unit extends IndexEntry>(shares: Array<[ranked: Unit[], bytes: number]>, name: (unit: Unit) => string): Unit[] {
+  const taken = new Map<string, Unit>();
   let size = 0;
-  const take = (ranked: Unit[], limit: number) => {
+  for (const [ranked, limit] of shares) {
     for (const unit of ranked) {
-      if (taken.has(unit) || size + unit.length > limit) continue;
-      taken.add(unit);
+      const named = name(unit);
+      if (taken.has(named) || size + unit.length > limit) continue;
+      taken.set(named, unit);
       size += unit.length;
     }
-  };
-  take(forBoot, bootBytes);
-  take(units.toSorted(byWorth), bytes);
-  return [...taken];
+  }
+  return [...taken.values()];
 }
 
 /**
@@ -259,20 +296,27 @@ function retained<Unit extends IndexEntry>(units: Unit[]): Unit[] {
   const forBoot = units
     .filter((unit) => unit.boot > 0)
     .sort((a, b) => Number(passedOver(a)) - Number(passedOver(b)) || byBoot(a, b));
-  return chosen(units, forBoot, 2 * BOOT_BYTES, MAX_PACK_BYTES);
+  return chosen(
+    [
+      [forBoot, 2 * BOOT_BYTES],
+      [units.toSorted(byWorth), MAX_PACK_BYTES],
+    ],
+    (unit) => unit.hash,
+  );
 }
 
 /**
  * Take the report of a machine into the pack: add the modules that it generated, value every
  * module by what the machine did with it, and drop the ones that are worth least over the
- * limit. That is a new version, the newest; a version itself never changes. Returns it. Other
+ * limit. That is a new version, the newest; a version itself never changes. Returns the name of
+ * the modules that an engine of the machine would load from it now (see `selection`). Other
  * machines update the same pack: an update that loses against one is made again.
  */
-export function updatePack(bucket: R2Bucket, key: string, report: JitReport, phase: Phase, reader: Reader): Promise<PackVersion> {
-  return withPackInMemory(() => updated(bucket, key, report, phase, reader));
+export function updatePack(bucket: R2Bucket, key: string, report: JitReport, phase: Phase, needs: Needs, reader: Reader): Promise<string> {
+  return withPackInMemory(() => updated(bucket, key, report, phase, needs, reader));
 }
 
-async function updated(bucket: R2Bucket, key: string, report: JitReport, phase: Phase, reader: Reader): Promise<PackVersion> {
+async function updated(bucket: R2Bucket, key: string, report: JitReport, phase: Phase, needs: Needs, reader: Reader): Promise<string> {
   const hashed = await Promise.all(report.units.map(async (unit) => ({ unit, hash: await sha256(unit.code) })));
   const used = new Set(report.used);
   // By the hash that the engine computed. It decides what a module is worth, never what it is
@@ -281,6 +325,10 @@ async function updated(bucket: R2Bucket, key: string, report: JitReport, phase: 
   for (let attempt = 0; attempt < UPDATE_ATTEMPTS; attempt++) {
     const head = await readNewest(bucket, key);
     const pack = (await readPack(bucket, key, head?.version ?? NO_PACK, reader)) ?? { units: [] };
+    // Never before the version that it follows: the clock of another writer may be ahead
+    const at = Math.max(Date.now(), head?.at ?? 0);
+    const faded = head && head.at > 0 ? 0.5 ** ((at - head.at) / WORK_HALF_LIFE_MS) : 1;
+    for (const unit of pack.units) unit.work *= faded;
     const byHash = new Map(pack.units.map((unit) => [unit.hash, unit]));
     const bySource = Map.groupBy(pack.units, source);
 
@@ -306,12 +354,10 @@ async function updated(bucket: R2Bucket, key: string, report: JitReport, phase: 
     const needed = (unit: IndexEntry) => used.has(unit.hash) || interpreted.has(unit.hash);
     for (const unit of byHash.values()) {
       const missed = interpreted.get(unit.hash);
-      if (missed === undefined) {
-        if (!used.has(unit.hash)) unit.work *= UNNEEDED;
-        continue;
-      }
-      unit.work += missed.instructions;
+      if (missed === undefined) continue;
+      // The code of a boot runs once: it is worth nothing to a machine that has booted
       if (phase === "boot") unit.boot = Math.max(unit.boot, missed.total);
+      else unit.work += missed.instructions;
     }
     for (const siblings of bySource.values()) {
       const one = siblings.some(needed);
@@ -326,36 +372,57 @@ async function updated(bucket: R2Bucket, key: string, report: JitReport, phase: 
     await bucket.put(versionKey(key, version), encode(kept));
 
     // The version before stays for the machines that run with it, from now for VERSION_KEPT_MS
-    const at = Date.now();
     const before = [...(head?.superseded ?? []), ...(head && head.version !== NO_PACK ? [{ version: head.version, at }] : [])];
     const superseded = before.filter((old) => at - old.at < VERSION_KEPT_MS);
-    const selection = async (of: Phase) => (await sha256(loadedUnits(kept, of).map((unit) => unit.hash).join())).slice(0, 32);
-    const selections = { boot: await selection("boot"), run: await selection("run") };
-    const pointer: Newest = { version, selections, superseded };
+    const pointer: Newest = { version, at, superseded };
     const onlyIf = head ? { etagMatches: head.etag } : new Headers({ "If-None-Match": "*" });
     if (await bucket.put(newestKey(key), JSON.stringify(pointer), { onlyIf })) {
       const gone = before.filter((old) => !superseded.includes(old));
       if (gone.length > 0) await bucket.delete(gone.map((old) => versionKey(key, old.version)));
-      return { version, selections };
+      return selection(loadedUnits(kept, phase, needs));
     }
     await bucket.delete(versionKey(key, version));
   }
   throw new Error(`The pack ${key} changed ${UPDATE_ATTEMPTS} times while it was updated`);
 }
 
-/** The modules of a pack as modules of the engine: ./jit-modules.js and what it imports. */
-/** The modules of a pack that an engine loads in a phase, as many as fit. */
-function loadedUnits<Unit extends IndexEntry>(units: Unit[], phase: Phase): Unit[] {
-  // In one order: the loader is to get the same code for a version every time
-  const forBoot = phase === "boot" ? units.filter((unit) => unit.boot > 0 && !passedOver(unit)).sort(byBoot) : [];
-  return chosen(units, forBoot, BOOT_BYTES, LOADED_BYTES).sort((a, b) => (a.hash < b.hash ? -1 : 1));
+/**
+ * The modules of a pack that an engine loads, as many as fit: for a machine that boots, the code
+ * of a boot; then what the machine itself needs, by the instructions that it interpreted for
+ * lack of the module, or for one that it only ran, by what the module is worth in general;
+ * then what is worth most in general. Of the modules of one page, one: the engine names the
+ * emulator one set of entry points for a page. A machine that boots gets no module that was
+ * passed over.
+ */
+function loadedUnits<Unit extends IndexEntry>(units: Unit[], phase: Phase, needs: Needs): Unit[] {
+  const eligible = phase === "boot" ? units.filter((unit) => !passedOver(unit)) : units;
+  const forBoot = phase === "boot" ? eligible.filter((unit) => unit.boot > 0).sort(byBoot) : [];
+  const needed = new Map(needs);
+  const worth = (unit: Unit) => (needed.get(unit.hash) || unit.work) / unit.length;
+  const own = eligible.filter((unit) => needed.has(unit.hash)).sort((a, b) => worth(b) - worth(a) || (a.hash < b.hash ? -1 : 1));
+  const loaded = chosen(
+    [
+      [forBoot, BOOT_BYTES],
+      [own, LOADED_BYTES],
+      [eligible.toSorted(byWorth), LOADED_BYTES],
+    ],
+    page,
+  );
+  // In one order: the loader is to get the same code for the same modules every time
+  return loaded.sort((a, b) => (a.hash < b.hash ? -1 : 1));
 }
 
-export function packModules(pack: Pack, phase: Phase, ranBytesMax = RAN_BYTES_MAX): Record<string, WorkerLoaderModule> {
+/** A name for a set of modules: an engine that is loaded with the same set runs the same code. */
+async function selection(units: IndexEntry[]): Promise<string> {
+  return (await sha256(units.map((unit) => unit.hash).join())).slice(0, 32);
+}
+
+/** The modules of a pack as modules of the engine, for a machine with these needs: ./jit-modules.js and what it imports. */
+export async function packModules(pack: Pack, phase: Phase, needs: Needs): Promise<Record<string, WorkerLoaderModule>> {
   const modules: Record<string, WorkerLoaderModule> = {};
   const imports: string[] = [];
   const entries: string[] = [];
-  const units = loadedUnits(pack.units, phase);
+  const units = loadedUnits(pack.units, phase, needs);
 
   units.forEach((unit, i) => {
     modules[`jit/${unit.hash}.wasm`] = { wasm: unit.code };
@@ -370,7 +437,7 @@ export function packModules(pack: Pack, phase: Phase, ranBytesMax = RAN_BYTES_MA
       `export const modules = new Map([${entries.join(",")}]);`,
       `export const entryPoints = ${JSON.stringify(entryPoints)};`,
       `export const bytes = ${units.reduce((sum, unit) => sum + unit.length, 0)};`,
-      `export const ranBytesMax = ${ranBytesMax};`,
+      `export const selection = "${await selection(units)}";`,
     ].join("\n"),
   };
   return modules;

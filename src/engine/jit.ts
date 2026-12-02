@@ -5,7 +5,7 @@
 
 import { createHash } from "node:crypto";
 import type { JitModules } from "../../vendor/stratum/libv86.mjs";
-import { bytes, entryPoints, modules, ranBytesMax } from "./jit-modules.js";
+import { bytes, entryPoints, modules } from "./jit-modules.js";
 
 /** A module that the JIT generated, and what it was generated from. */
 export interface JitUnit {
@@ -37,12 +37,10 @@ export interface JitReport {
 }
 
 /**
- * The loaded modules that have run in this isolate may have `ranBytesMax` in all (the worker
- * says how much: RAN_BYTES_MAX in worker/jit-pack.ts). What the platform compiled for a module
- * stays as long as the isolate lives, also when the engine in it is started again. A module
- * over the limit counts as not found: its code is interpreted.
+ * The hashes of the loaded modules that have run in this isolate, and their size. What the
+ * platform compiled for a module stays as long as the isolate lives, also when the engine in it
+ * is started again.
  */
-/** The hashes of the loaded modules that have run in this isolate, and their size. */
 const ran = new Set<string>();
 let ranBytes = 0;
 
@@ -58,8 +56,6 @@ export class Jit implements JitModules {
   }
   hits = 0;
   misses = 0;
-  /** How many times a loaded module was not run because of ranBytesMax. */
-  overLimit = 0;
 
   private readonly known = new Map<number, Map<number, Uint16Array>>();
   private readonly used = new Set<string>();
@@ -88,7 +84,7 @@ export class Jit implements JitModules {
   ): WebAssembly.Module | undefined {
     const hash = createHash("sha256").update(code).digest("hex");
     const found = modules.get(hash);
-    if (found && (ran.has(hash) || ranBytes + found.bytes <= ranBytesMax)) {
+    if (found) {
       this.hits++;
       this.used.add(hash);
       if (!ran.has(hash)) {
@@ -99,13 +95,12 @@ export class Jit implements JitModules {
     }
 
     this.misses++;
-    if (found) this.overLimit++;
     // The page is generated again each time it has been interpreted for long enough
     this.interpreted.set(hash, (this.interpreted.get(hash) ?? 0) + interpreted);
     this.interpretedInAll.set(hash, (this.interpretedInAll.get(hash) ?? 0) + interpreted);
     // The module goes to the worker with every report in which it was missed: the pack may
     // have dropped it since
-    if (!found && !this.pendingHashes.has(hash) && this.pendingBytes + code.length <= MAX_PENDING_BYTES) {
+    if (!this.pendingHashes.has(hash) && this.pendingBytes + code.length <= MAX_PENDING_BYTES) {
       this.pendingHashes.add(hash);
       this.pending.push({ hash, keyLow, keyHigh, entryPoints: Array.from(entryPoints), code: code.slice() });
       this.pendingBytes += code.length;

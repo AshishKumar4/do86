@@ -41,10 +41,11 @@ browser ── WebSocket ──▶ Worker ──▶ Durable Object (one per mach
 emulator's JIT produces WebAssembly. So the Durable Object loads the emulator as a
 [facet](https://developers.cloudflare.com/dynamic-workers/usage/durable-object-facets/) through
 the Worker Loader, together with JIT modules from earlier runs. The JIT generates the same
-module for the same code and finds it by hash. Missing modules are collected, ranked by how
-much interpreted work they would have saved, and the best 4 MB are loaded the next time the
-engine is loaded. That takes 2 s and keeps the screen. Machines that boot the same images share
-their modules.
+module for the same code and finds it by hash. Missing modules are collected and ranked by how
+much interpreted work they would have saved. An engine holds 4 MB of them: first what its own
+machine missed, then what machines of that system need in general. When a machine has
+interpreted enough code that a module exists for, its engine is loaded again with them. That
+takes 2 s and keeps the screen. Machines that boot the same images share their modules.
 
 **Nothing can read real time.** Inside a facet, time stands still while code runs, and the
 clock of the Durable Object around it catches up with real time only every second or two. So

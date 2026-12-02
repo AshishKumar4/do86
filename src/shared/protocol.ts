@@ -50,8 +50,6 @@ const ZERO_STATS = {
   wasmBytes: 0,
   /** The size of the loaded JIT modules that have run. */
   jitRanBytes: 0,
-  /** How many times a loaded module was not run, because as much has run as an engine may. */
-  jitOverLimit: 0,
 };
 
 export type Stats = typeof ZERO_STATS;
