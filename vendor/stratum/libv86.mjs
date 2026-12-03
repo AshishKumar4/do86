@@ -9433,7 +9433,7 @@ CPU23.prototype.codegen_finalize = function(wasm_table_index, start, state_flags
     if (!module2)
       return FINALIZE_UNAVAILABLE;
     let f = new WebAssembly.Instance(module2, { e: this.jit_imports }).exports.f;
-    return this.wm.wasm_table.set(wasm_table_index + WASM_TABLE_OFFSET, f), this.jit_host_modules[wasm_table_index] = module2, FINALIZE_DONE;
+    return this.wm.wasm_table.set(wasm_table_index + WASM_TABLE_OFFSET, f), this.jit_take_ran_work(wasm_table_index), this.jit_host_modules[wasm_table_index] = module2, FINALIZE_DONE;
   }
   let result = WebAssembly.instantiate(code, { e: this.jit_imports }).then((result2) => {
     let f = result2.instance.exports.f;

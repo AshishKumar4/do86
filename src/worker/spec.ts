@@ -6,7 +6,11 @@ import { CATALOG, SPEC_LIMITS, type MachineSpec, type MediaSource } from "../sha
 const MB = 1024 * 1024;
 
 const mediaSource: z.ZodType<MediaSource> = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("bucket"), key: z.string().startsWith("images/").max(200) }),
+  z.object({
+    kind: z.literal("bucket"),
+    key: z.string().startsWith("images/").max(200),
+    edits: z.array(z.object({ at: z.number().int().nonnegative(), text: z.string().max(200) })).max(64).optional(),
+  }),
   z.object({ kind: z.literal("url"), url: z.url({ protocol: /^https$/ }).max(2000) }),
   z.object({
     kind: z.literal("parts"),
@@ -75,8 +79,24 @@ export async function specFromRequest(
   return { spec, os: parsed.data.os, cold: parsed.data.snapshot === false };
 }
 
+const isMachineSpec = (value: unknown): value is MachineSpec => machineSpec.safeParse(value).success;
+
+/**
+ * The machine that a snapshot was published as, from the text that its manifest has, or null
+ * if the text describes none. The properties stay in their order: the engine continues from a
+ * snapshot only where the description of the machine is the same text.
+ */
+export function publishedSpec(text: string): MachineSpec | null {
+  try {
+    const value: unknown = JSON.parse(text);
+    return isMachineSpec(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The machine that a system of the catalog is, or null if there is none of that name. */
-export function catalogSpec(os: string): MachineSpec | null {
+function catalogSpec(os: string): MachineSpec | null {
   const entry = Object.hasOwn(CATALOG, os) ? CATALOG[os] : undefined;
   if (!entry) return null;
   const { description: _description, group: _group, ...spec } = entry;

@@ -6,7 +6,7 @@ import { CATALOG } from "../shared/catalog";
 import type { Env } from "./env";
 import { readSnapshotManifest } from "./images";
 import { ACTIONS, type Action } from "./machine";
-import { catalogSpec, specFromRequest } from "./spec";
+import { publishedSpec, specFromRequest } from "./spec";
 import { connectTcp } from "./tcp";
 
 export { EngineLog } from "./engine-log";
@@ -26,7 +26,12 @@ async function api(request: Request, env: Env, id: string, action: string | unde
       case "POST": {
         const requested = await specFromRequest(request);
         if ("error" in requested) return Response.json(requested, { status: 400 });
-        return Response.json({ spec: await machine.create(requested.spec, requested.os, requested.cold) });
+        // A machine that continues from a snapshot is the machine that the snapshot was
+        // published as. The catalog can say another one since: that one boots from its
+        // images, and is what new machines are once its snapshot is published
+        const snapshot = requested.os === null || requested.cold ? null : await readSnapshotManifest(env.BUCKET, snapshotFormat, requested.os);
+        const spec = (snapshot && publishedSpec(snapshot.spec)) ?? requested.spec;
+        return Response.json({ spec: await machine.create(spec, requested.os, requested.cold) });
       }
       case "GET": {
         const info = await machine.info();
@@ -87,7 +92,7 @@ async function snapshots(request: Request, env: Env, ctx: ExecutionContext): Pro
   const names = Object.keys(CATALOG);
   const manifests = await Promise.all(names.map((name) => readSnapshotManifest(env.BUCKET, snapshotFormat, name)));
   const response = Response.json(
-    names.filter((name, i) => manifests[i]?.spec === JSON.stringify(catalogSpec(name))),
+    names.filter((_, i) => manifests[i] !== null),
     { headers: { "Cache-Control": "public, max-age=60" } },
   );
   ctx.waitUntil(caches.default.put(key, response.clone()));

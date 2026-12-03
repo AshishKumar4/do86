@@ -428,7 +428,8 @@ export class MachineDO extends DurableObject<Env> {
       // Asked again: the user may have begun to type while the modules went to the pack, and
       // the pack may give the machine what it has after all
       if (await quiet()) {
-        if (this.gains()) return this.reload();
+        // Whoever asked for it, the machine or its user, had the reason
+        if (this.wouldChange()) return this.reload();
         this.reloadWantedSince = null;
         this.collectAfter = unavailable + reloadAfterUnavailable(stored.generation);
       }

@@ -47,11 +47,6 @@ export function withPackInMemory<T>(work: () => Promise<T>): Promise<T> {
   turn = done.catch(() => {});
   return done;
 }
-/**
- * A machine that boots gets this much of the code of a boot. In the packs of four systems, the
- * megabyte that was worth most held 72 to 100 % of the interpreted work (2026-12-01).
- */
-const BOOT_BYTES = 2 * 1024 * 1024;
 const UPDATE_ATTEMPTS = 3;
 /**
  * Machines keep their version until they load new modules or sleep, which is minutes. A version
@@ -129,7 +124,7 @@ const mostNeeded = (a: Needs[number], b: Needs[number]) => b[1] - a[1] || (a[0] 
 function added(needs: Needs, work: JitReport["ran"]): Needs {
   const sum = new Map(needs);
   for (const { hash, instructions } of work) sum.set(hash, (sum.get(hash) ?? 0) + instructions);
-  return [...sum];
+  return [...sum].sort(mostNeeded).slice(0, NEEDS_MAX);
 }
 
 /** The tally with the report of the engine in it. */
@@ -268,14 +263,15 @@ export async function readPack(bucket: R2Bucket, key: string, version: string, r
 const WORK_HALF_LIFE_MS = 3 * 24 * 3600 * 1000;
 
 /**
- * What a module was generated from: the page (its key) and the entry points into it. The
+ * What a module was generated from: the page (its key), the entry points into it and where
+ * its blocks begin. The
  * emulator generates one module from that, except that a branch into another mapping of the same
  * page is part of the module only while that mapping exists. So two modules from one source
  * are two mappings, which machines need by turns, or one of them is of a build of the emulator
  * that generated other code, which no machine needs again.
  */
-function source(unit: Pick<IndexEntry, "keyLow" | "keyHigh" | "entryPoints">): string {
-  return `${unit.keyHigh}:${unit.keyLow}:${unit.entryPoints.join()}`;
+function source(unit: Pick<IndexEntry, "keyLow" | "keyHigh" | "entryPoints" | "blocks">): string {
+  return `${unit.keyHigh}:${unit.keyLow}:${unit.entryPoints.join()}:${unit.blocks.join()}`;
 }
 
 /** A module that was passed over this often in a row is taken for one that no machine needs again. */
@@ -325,7 +321,7 @@ function retained<Unit extends IndexEntry>(units: Unit[]): Unit[] {
     .sort((a, b) => Number(passedOver(a)) - Number(passedOver(b)) || byBoot(a, b));
   return chosen(
     [
-      [forBoot, 2 * BOOT_BYTES],
+      [forBoot, 2 * LOADED_BYTES],
       [units.toSorted(byWorth), MAX_PACK_BYTES],
     ],
     (unit) => unit.hash,
@@ -425,6 +421,12 @@ async function updated(bucket: R2Bucket, key: string, report: JitReport, phase: 
  * in the code of the module; then what is worth most in general. Of the modules of one page,
  * one: the engine names the emulator one set of entry points for a page. A machine that boots
  * gets no module that was passed over.
+ *
+ * What a booting machine needed with its last engine is behind it: a boot runs its code once.
+ * In a trace of a Lubuntu boot (74 G instructions, 2026-12-02), the 4 MiB that were worth most
+ * over the whole boot held 75 % of the interpreted work, and the 4 MiB that had fit the two
+ * billion instructions before, 63 %. Until 2026-12-03 a booting machine got 2 MiB by the
+ * first measure and the rest by the second.
  */
 function loadedUnits<Unit extends IndexEntry>(units: Unit[], phase: Phase, needs: Needs): Unit[] {
   const eligible = phase === "boot" ? units.filter((unit) => !passedOver(unit)) : units;
@@ -434,7 +436,7 @@ function loadedUnits<Unit extends IndexEntry>(units: Unit[], phase: Phase, needs
   const own = eligible.filter((unit) => needed.has(unit.hash)).sort((a, b) => worth(b) - worth(a) || (a.hash < b.hash ? -1 : 1));
   const loaded = chosen(
     [
-      [forBoot, BOOT_BYTES],
+      [forBoot, LOADED_BYTES],
       [own, LOADED_BYTES],
       [eligible.toSorted(byWorth), LOADED_BYTES],
     ],

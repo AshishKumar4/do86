@@ -48,18 +48,25 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
 - **JIT**: a module covers one page and its bytes depend only on the code. The engine finds
   modules of earlier runs by SHA-256 (`src/engine/jit.ts`); the supervisor keeps them per kind of
   machine in R2 (`src/worker/jit-pack.ts`) and reloads the engine with them (`generation`) when
-  the engine has interpreted about 8 s worth of code that it had generated a module for and
-  could not run (`RELOAD_AFTER_UNAVAILABLE`, Stratum `get_unavailable_work`), and it would
-  get other modules than it has (`MachineDO.gains`, `selection`). A pack has
+  other modules would have saved it about 4 s of interpreting, on balance (`Choice.gain`,
+  `MachineDO.gains`): what it interpreted for lack of modules that the next engine would have,
+  less what it ran in modules that the next would not have. It asks each time that it has
+  interpreted as much of code that it had generated a module for and could not run
+  (`RELOAD_AFTER_UNAVAILABLE`, Stratum `get_unavailable_work`). Until 2026-12-03 any other
+  choice of modules loaded the engine anew, and a busy guest with more code than an engine
+  holds was loaded anew every minute or two without end. A pack has
   versions that do not change, one per update, and a pointer to the newest. The bucket keeps a
   version for a day after another became the newest. A pack keeps 24 MiB (`MAX_PACK_BYTES`) and
-  ranks its modules for that: Stratum says how many instructions were interpreted in a page
-  before its module was generated, and the pack adds that to the module's `work`. Work halves
+  ranks its modules for that by `work`: the instructions that guests executed in the code of
+  the module, in the module itself (Stratum counts them, `JitModules.ran`) or interpreted for
+  lack of it (counted in the page before the module is generated). Work halves
   in three days (`WORK_HALF_LIFE_MS`). A second ranking, `boot`, does not fade and is all that
   a report of a booting machine adds to: a boot runs the same code every time and runs it
-  once. An engine loads 4 MiB (`LOADED_BYTES`), chosen for its machine (`loadedUnits`): what
-  the machine itself missed or ran of late (`Needs`, kept in the object as `jit-tally` and,
-  for each generation of the engine, `jit-needs`), then what is worth most in general, and of
+  once. An engine loads 4 MiB (`LOADED_BYTES`), chosen for its machine (`loadedUnits`): for
+  a machine that boots, by `boot`; else what the guest of the machine itself executed of
+  late, compiled or not (`Needs`, kept in the object as `jit-demand` and, for each generation
+  of the engine, `jit-needs`; what an earlier engine saw counts half), then what is worth
+  most in general, and of
   the modules of one page only one. An engine runs nearly all of what is chosen for it, so
   the size is what its memory bears (see Platform facts), and one that still ends as
   `exceededMemory` twice goes on without modules (`MachineDO.outOfMemory`). Until 2026-12-02 work
@@ -72,7 +79,14 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
   about 40 % smaller, twice as many fit an engine, and a page of which the engine has a module
   is generated from exactly that module's entry points, so the module is found whatever this
   run has seen (267 of 272 loaded modules against a store from another session; 216 of 274
-  before). A pack is keyed by
+  before). A module also leaves out the blocks that had never run when it was generated
+  (Stratum `Blocks`, `Seen`): 35 to 45 % of the instructions of a module were in such blocks.
+  A jump into a block that is not there leaves the module, and the page is generated again
+  with that block when it happens often. Modules are 36 % smaller. The pack keeps where the
+  blocks of a module begin (`blocks`) next to its entry points, and a page of which the engine
+  has a module is generated from both. On do86.dev the first terminal of a Lubuntu machine
+  interpreted 126 to 133 M of its 860 to 896 M instructions, not 199 to 208 M, and was there
+  after 13.9 s (median of 18 launches), not after 16.3 s. A pack is keyed by
   the media of the machine, not by the build of the emulator: a module is used only where the
   JIT generates the same bytes again. Stratum keeps that true from build to build: everything
   that generated code refers to has a fixed address (`global_pointers.rs`). Until 2026-12-01
@@ -87,6 +101,11 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
   that it dropped and that is missed again begins with the worth of its siblings.
 - **Snapshots** (`src/engine/snapshot.ts`): the checkpoint of a booted machine in R2. A new machine
   of the same catalog system (`Stored.os`) with no checkpoint of its own continues from it.
+  Such a machine is the machine that the snapshot was published as (`publishedSpec`), whatever
+  the catalog says since: the engine continues from a snapshot only where the description of
+  the machine is the same text. So a change of a catalog entry reaches cold boots at once, and
+  new machines when the snapshot is published again (on 2026-12-03 a changed entry made every
+  new Lubuntu, Slax and antiX boot from its image for ten minutes).
   Each publication is a revision of its own; the manifest names the current one.
   `POST /api/machines/<id>/publish` with the admin token publishes; `e2e.ts --publish` does it for
   every system that boots, once the guest is quiet.
@@ -129,7 +148,9 @@ browser ←WebSocket→ Worker → MachineDO (supervisor, one per machine) → E
   guest that polls the keyboard and keeps the last byte saw only the release. The boot menu of
   ToaruOS never took Enter that way.
 - **Protocol** (`src/shared/protocol.ts`) and **catalog** (`src/shared/catalog.ts`) are shared by
-  the Worker, the engine and the browser. The catalog is the only list of systems.
+  the Worker, the engine and the browser. The catalog is the only list of systems. An entry
+  can change bytes of its image as machines read it (`Edit`, applied in `Media.read`): the
+  image in the bucket stays what its publisher made.
 
 ## Platform facts (measured on staging, 2026-11-30)
 
@@ -364,6 +385,36 @@ Do not assume platform behaviour. These were measured; measure again before you 
 - **The bookkeeping of the interpreter is not where its time goes.** It does four hash
   operations for every basic block (`jit_increase_hotness_and_maybe_compile`); an emulator
   without any of it interpreted about 5 % faster.
+- **Linux moves its kernel at every boot, and a boot then finds no compiled code of the boot
+  before** (2026-12-03, lab). Kernel address randomisation changes the bytes of every page of
+  kernel code. Of the work that two boots of an image interpreted, this much was in the same
+  modules: Lubuntu 41 % (first 6 G instructions), antiX 53 %, Slax 79 % (24 G). With `nokaslr`
+  on the kernel command line: 100 %, 94 % and 99 %. The catalog edits the boot menus of those
+  three images for that (`NOKASLR` in `catalog.ts`). A second boot with the 4 MiB that the
+  first boot was worth most in then ran the first 24 G instructions 3.6 to 5.6 times as fast
+  under Node and interpreted 4 to 13 % of them, not 99 %. The kernel that the catalog boots
+  itself (Linux 6.8) does not move.
+- **What a boot needs, one set of modules mostly holds.** In a trace of a Lubuntu boot (74 G
+  instructions, in stretches of 2 G): the 4 MiB that are worth most over the whole boot hold
+  75 % of the interpreted work; the best 4 MiB for each two stretches, 90 %; for each
+  stretch, 94 %; the 4 MiB that fit the stretch before, 63 %. So a booting machine loads by
+  the ranking of whole boots (`boot`), not by what it just missed.
+- **The interpreter executes about 218 host instructions for a guest instruction** (2026-12-03,
+  `perf stat` on an interpreted Linux boot), at 0.13 to 0.18 mispredicted branches: its
+  dispatch is predicted, and its time is instructions. They are spread: the instruction
+  itself about 60, the loop and the bookkeeping of a run about 39 (a run is 10 instructions
+  long), the address of a memory operand about 28, a memory read about 16. Every helper
+  returns its value or a page fault through memory (`Result<i32, ()>` on wasm32, also with
+  `+multivalue`). Other settings of `wasm-opt` (-O4, more inlining, `--converge`) change
+  nothing. `resolve_modrm32` without its jump table is 2 % fewer. The ten most frequent
+  opcodes are 43 % of the interpreted instructions of a desktop: no short list of fast paths
+  covers them. Compare interpreters with `.scratch/lab/cmp.sh`: the same guest work
+  (`LAB_INSTRUCTIONS`) at the same moment on cores of their own; host instructions per guest
+  instruction do not move with the load of the machine, cycles do by 15 %.
+- **A pack that an older build of the emulator made is no baseline.** A lab pack from before
+  the last change of the code generator left 40 % of a launch interpreted, and one that the
+  same build made, 17 %. Generate the modules of both sides of a comparison with the build
+  that runs them.
 - **A cache of decoded instructions makes the interpreter slower** (built and measured
   2026-12-02; the patch is `.scratch/decoded-interpreter/` in Stratum). Every instruction was
   decoded once into a 32-byte record and run from it; 65 536 records, found by address. It

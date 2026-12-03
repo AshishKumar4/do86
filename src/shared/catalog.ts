@@ -1,9 +1,18 @@
 // The machines that do86 offers, and the shape of a machine that a user describes.
 
 /** Where the bytes of a disk, a CD or a kernel come from. */
+/**
+ * Bytes of an image that a machine reads otherwise than the image has them: `text` at offset
+ * `at`, in place of as many bytes. The image in the bucket stays what its publisher made.
+ */
+export interface Edit {
+  at: number;
+  text: string;
+}
+
 export type MediaSource =
   /** An object in the images bucket. */
-  | { kind: "bucket"; key: string }
+  | { kind: "bucket"; key: string; edits?: Edit[] }
   /** A server that answers HTTP range requests. */
   | { kind: "url"; url: string }
   /**
@@ -47,7 +56,24 @@ export interface CatalogEntry extends MachineSpec {
 const MB = 1024 * 1024;
 const COPY_SH = "https://i.copy.sh/";
 
-const bucket = (file: string): MediaSource => ({ kind: "bucket", key: `images/${file}` });
+const bucket = (file: string, edits?: Edit[]): MediaSource => ({ kind: "bucket", key: `images/${file}`, ...(edits && { edits }) });
+const edited = (text: string, ...offsets: number[]): Edit[] => offsets.map((at) => ({ at, text }));
+
+/**
+ * Linux loads its kernel at another address with every boot, unless its command line says
+ * `nokaslr`. Then a boot runs other code than the boot before, and finds none of the modules
+ * that the JIT generated for it: of the work that two boots of Lubuntu interpreted, 41 % was in
+ * the same modules, and with `nokaslr` 87 % (2026-12-03). So the boot menus of these images say
+ * it. An edit replaces as many bytes as it has, in every copy of the menu:
+ * - Lubuntu: "splash ---" at the end of each command line (`grep -abo "quiet splash ---"`).
+ * - Slax: two options for a RAM disk that its kernel does not have.
+ * - antiX: the first menu entry, without the indentation of two lines.
+ */
+const NOKASLR = {
+  lubuntu: edited("nokaslr   ", 817302, 817487, 817648, 1183940857, 1183941039, 1183941190, 1185562801, 1185562983, 1185563134),
+  slax: edited("nokaslr".padEnd(31), 423277317, 423277521, 423658304, 423658512, 423658732, 423658939),
+  antix: edited("KERNEL /antiX/vmlinuz\nAPPEND quiet nokaslr\n", 2244966990, 2247424590),
+};
 const parts = (directory: string, extension: string, size: number): MediaSource => ({
   kind: "parts",
   base: `${COPY_SH}${directory}/`,
@@ -162,7 +188,7 @@ export const CATALOG: Record<string, CatalogEntry> = {
     memoryMb: 512,
     acpi: true,
     boot: "cdrom",
-    cdrom: bucket("slax-32bit-debian-12.2.0.iso"),
+    cdrom: bucket("slax-32bit-debian-12.2.0.iso", NOKASLR.slax),
   },
   antix: {
     ...pc,
@@ -172,7 +198,7 @@ export const CATALOG: Record<string, CatalogEntry> = {
     memoryMb: 512,
     acpi: true,
     boot: "cdrom",
-    cdrom: bucket("antiX-26.1_386-full.iso"),
+    cdrom: bucket("antiX-26.1_386-full.iso", NOKASLR.antix),
   },
   lubuntu: {
     ...pc,
@@ -182,7 +208,7 @@ export const CATALOG: Record<string, CatalogEntry> = {
     memoryMb: 1024,
     acpi: true,
     boot: "cdrom",
-    cdrom: bucket("lubuntu-18.04.5-desktop-i386.iso"),
+    cdrom: bucket("lubuntu-18.04.5-desktop-i386.iso", NOKASLR.lubuntu),
   },
   slitaz: {
     ...pc,

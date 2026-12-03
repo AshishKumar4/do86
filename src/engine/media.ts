@@ -97,6 +97,14 @@ export class Media {
       throw new Error(`Read ${data.length} bytes of an image at ${offset} where ${expected} were expected`);
     }
     this.fetchedBytes += data.length;
+    if (source.kind === "bucket") {
+      for (const { at, text } of source.edits ?? []) {
+        const bytes = new TextEncoder().encode(text);
+        const from = Math.max(at, offset);
+        const to = Math.min(at + bytes.length, offset + data.length);
+        if (from < to) data.set(bytes.subarray(from - at, to - at), from - offset);
+      }
+    }
     return data;
   }
 
