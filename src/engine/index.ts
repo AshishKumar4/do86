@@ -39,7 +39,12 @@ export interface Report {
   jitSelection: string;
 }
 
-const FRAME_INTERVAL_MS = 1000 / 30;
+/**
+ * A browser gets a picture no sooner than this after the one before, in the time of the guest.
+ * Until 2026-12-03 it was a thirtieth of a second: a busy guest runs for 24 ms at a time, so
+ * every second run brought a picture, 20 a second, and the pointer of a guest moved in steps.
+ */
+const FRAME_INTERVAL_MS = 1000 / 60;
 const STATS_INTERVAL_MS = 1000;
 /** A browser gets this many screen updates before it has to say that it drew one. */
 const MAX_UNDRAWN_UPDATES = 4;

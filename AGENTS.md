@@ -385,6 +385,43 @@ Do not assume platform behaviour. These were measured; measure again before you 
 - **The bookkeeping of the interpreter is not where its time goes.** It does four hash
   operations for every basic block (`jit_increase_hotness_and_maybe_compile`); an emulator
   without any of it interpreted about 5 % faster.
+- **A pack that starts empty is a slow system for whoever uses it next.** On 2026-12-03 the
+  packs got another form and other keys (`PACK_FORM`), and every system began without
+  modules: KolibriOS had 20 where it had 184, Haiku 243 of 661, the BSDs, Minix, 9front and
+  SliTaz none, and they ran interpreted until their owner said so. A snapshot machine that
+  idles reports nothing (it never interprets the 100 million instructions that make it
+  bring its modules to the pack), so a pack does not fill by itself. The modules of the old
+  packs were merged into the new ones the same day: a module without a list of blocks is
+  generated in full (Stratum `Blocks::All`), which is what the old ones are. Whoever changes
+  what a pack is carries the old modules over in the same change. A pack of more than
+  `MAX_PACK_BYTES` must not be written: the Worker holds two of them in memory.
+- **The emulator's JavaScript must not compute what a debug build logs.** `dbg_log` and
+  `dbg_assert` return at once in a release, but a bundler keeps their arguments: about 300
+  places made the hex text of a value for every access to a port (a read of the serial
+  port's line status did). Stratum's `tools/build_esm.mjs` makes every such call depend on
+  `DEBUG`, and it is gone with its arguments. In a profile of AqeousOS that text was 7 % of
+  the time.
+- **A guest with two cpus pays for every time slice.** PAUSE ends a slice (see Several cpus),
+  so a cpu that waits for a lock has slices of a few instructions, and each ended with a
+  call into JavaScript for the timers of the devices: 15 % of the time of AqeousOS in that
+  call and 15 % in getting there. The timers now run when 0.05 ms have passed for the guest
+  (`TIMERS_STEP_MS`): 301 to 389 M instructions a second under Node, not 147.
+- **An edge on a masked line of the I/O APIC is kept**, and delivered when the guest unmasks
+  the line. The chip forgets it; QEMU keeps it, and guests are written on QEMU. AqeousOS
+  talks to the keyboard before it routes its interrupt: the answer was never fetched, the
+  keyboard controller sends nothing while a byte waits, and a freshly booted AqeousOS took
+  no key at all. One that was restored did (`next_byte_is_ready` is not saved), so the
+  snapshot hid it from the test.
+- **What AqeousOS does in QEMU is the measure for it** (`qemu-system-i386 -M pc -smp 2
+  -m 3584 -kernel aqeous.bin` with an AHCI disk, 2026-12-03): it shows its prompt and echoes
+  keys, and Enter runs nothing. With one cpu it echoes nothing. Here it does the same as with
+  two cpus in QEMU.
+- **How the pointer feels is frames and the turn.** Measured from the development machine
+  with `latency` of `.scratch/use.ts` (a pointer move, then the time until the next
+  picture): 20 to 65 ms in the median on twelve systems, and 18 to 28 pictures a second
+  while the pointer moves, because a picture was due every 33 ms and a busy guest runs for
+  24 ms at a time: every second run. The interval is a sixtieth of a second since
+  (`FRAME_INTERVAL_MS`).
 - **Linux moves its kernel at every boot, and a boot then finds no compiled code of the boot
   before** (2026-12-03, lab). Kernel address randomisation changes the bytes of every page of
   kernel code. Of the work that two boots of an image interpreted, this much was in the same
@@ -522,9 +559,17 @@ and fetches a page on Linux after a restore without asking for a lease again.
 
 ## Known issues (2026-12-01)
 
-- 19 of 25 catalog systems boot within seven minutes (table in README.md). Not FreeBSD, ToaruOS,
-  SliTaz. Slax, antiX and Lubuntu reach their desktops after about 30 minutes; from their
-  snapshots in 25 to 85 s. A snapshot is published with `--publish` of `scripts/e2e.ts` or
+- 19 of 25 catalog systems boot within seven minutes (table in README.md, 2026-12-01). Not
+  FreeBSD, ToaruOS, SliTaz. Slax, antiX and Lubuntu took 30 minutes and more to their desktops
+  then. On 2026-12-03, with `nokaslr`, modules by what boots execute and fewer reloads:
+  Lubuntu 13 to 17 minutes (1023 s with empty packs, then 782 s and 809 s; a third boot was
+  busy for nine and a half minutes and interpreted 10 % of its 69 G instructions), Slax 1326 s,
+  then 1059 s and 994 s. What is left is the interpreted tail of a desktop that starts, guest
+  memory that pages (the pool is full: 10 to 48 thousand evictions a minute) and the saves.
+  A cold Lubuntu ended once with a black, idle screen. antiX never comes to rest, on do86.dev
+  as in the lab: its desktop monitor (conky) is about half of its load. Its snapshot, and
+  Lubuntu's, are from 2026-12-02; Slax's is from a `nokaslr` boot of 2026-12-03. From their
+  snapshots in 10 to 20 s. A snapshot is published with `--publish` of `scripts/e2e.ts` or
   `POST /api/machines/<id>/publish`. A snapshot belongs to a format (`snapshotFormat`: Stratum's
   `STATE_VERSION`, the form of guest RAM in the store and the BIOS files), not to a build: a change of Stratum
   that leaves the saved state alone keeps every snapshot. Whoever changes what `save_state`
@@ -542,8 +587,9 @@ and fetches a page on Linux after a restore without asking for a lease again.
   Detected: 2 CPUs". The catalog's Linux kernel is built for one cpu, and the NetBSD image
   attaches its cpu as "(uniprocessor)". Cpus take turns on one thread, so more of them do not
   make a guest faster.
-- **AqeousOS** (2 cpus, SATA, 3.5 GB) reached its shell once and showed nothing in other runs,
-  before the fixes above. Not run since.
+- **AqeousOS** (2 cpus, SATA, 3.5 GB) boots to its prompt in two seconds and echoes keys.
+  Enter runs no command, here as in QEMU (see Platform facts). The test only looked for the
+  prompt until 2026-12-03 and did not see that a freshly booted machine took no key.
 - **ReactOS** stopped with "Can't load boot driver Intelide.sys" on the image `reactos-v2`, also
   with 64 MB of RAM and without ACPI. The image `reactos-v3` reaches its desktop in under five
   minutes: the catalog has that one. **ToaruOS**: sometimes does not take the key at its boot
@@ -589,8 +635,8 @@ cd ../do86 && bun scripts/vendor.ts
    `node --cpu-prof`, or `perf record -k mono` with `node --perf-prof` for the machine code.
 3. **Test with new machine ids.** An old machine continues from its checkpoint.
 4. **Test KolibriOS, Linux and AqeousOS after any change.** They use different paths: floppy and
-   graphics; kernel, serial and network; multiboot, SATA, several cpus and paged memory. AqeousOS
-   does not boot yet.
+   graphics; kernel, serial and network; multiboot, SATA, several cpus and paged memory. Type
+   into AqeousOS, from its snapshot and from its image: its prompt alone says little.
 5. **A deploy resets running machines to their last save.** New objects are reset for about
    300 s after it, so wait before a test.
 6. Scratch files go to `.scratch` (ignored). `/tmp` is RAM on this machine.

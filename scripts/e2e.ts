@@ -379,6 +379,24 @@ function showsBooted(viewer: Viewer, expected: Booted): boolean {
  * follows: to a place, for a guest with an absolute pointing device; out of the top left
  * corner, for one with a mouse.
  */
+/**
+ * A letter that is typed at a prompt on a text screen shows there. AqeousOS took no key when it
+ * had just booted, and showed its prompt all the same (2026-12-03).
+ */
+async function keyboardTypes(viewer: Viewer): Promise<boolean> {
+  const KEY_X = 0x2d;
+  const before = viewer.screenText();
+  viewer.send({ type: "key", down: true, scancode: KEY_X });
+  viewer.send({ type: "key", down: false, scancode: KEY_X });
+  const typed = await viewer.until(() => viewer.screenText() !== before && /x\s*$/i.test(viewer.screenText()), 10);
+  // The prompt is left as it was: the machine may be published
+  const BACKSPACE = 0x0e;
+  viewer.send({ type: "key", down: true, scancode: BACKSPACE });
+  viewer.send({ type: "key", down: false, scancode: BACKSPACE });
+  await viewer.until(() => viewer.screenText() === before, 5);
+  return typed;
+}
+
 async function pointerMoves(viewer: Viewer): Promise<boolean> {
   const SPOT = 0.06;
   // A desktop that has just been restored draws its pointer seconds after the mouse moved
@@ -579,6 +597,7 @@ async function test(os: string): Promise<Result> {
     if (booted && viewer.graphical && expected.pointer !== false) {
       check("pointer", await pointerMoves(viewer), viewer.absolutePointer ? "follows the position that it is told" : "follows the movement that it is told");
     }
+    if (booted && expected.screen && !viewer.graphical) check("keyboard", await keyboardTypes(viewer), "shows a letter that is typed");
 
     // A system gets the rest of the time that it had to boot to come to rest
     const settleSeconds = Math.max(SETTLE_SECONDS, bootSeconds - (Date.now() - startedAt) / 1000);
