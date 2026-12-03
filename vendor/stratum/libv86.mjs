@@ -9410,7 +9410,7 @@ CPU23.prototype.load_bios = function() {
       return addr &= 1048575, this.mem8[addr];
     }.bind(this),
     function(addr, value) {
-      addr &= 1048575, this.mem8[addr] = value;
+      addr &= 1048575, this.jit_dirty_cache(addr, addr + 1), this.mem8[addr] = value;
     }.bind(this)
   );
 };

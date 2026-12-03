@@ -364,15 +364,23 @@ Do not assume platform behaviour. These were measured; measure again before you 
 - **The bookkeeping of the interpreter is not where its time goes.** It does four hash
   operations for every basic block (`jit_increase_hotness_and_maybe_compile`); an emulator
   without any of it interpreted about 5 % faster.
-- **A cache of decoded instructions would hit and save little** (measured 2026-12-02, before
-  building one). An interpreted instruction is one that was interpreted before in 94 to 99.6 %
-  of the cases, with 64 000 entries (Lubuntu opening a terminal and a file manager, a Haiku
-  application, a Linux boot). But decoding is cheap already: the interpreter is generated with
-  one arm per opcode, and what a cache can skip is the fetch of the bytes and the address of
-  the operand. An emulator that did that part twice for every instruction with a memory
-  operand was 6 to 11 % slower (three runs each, on a machine under load). A cache saves less
-  than that, because its lookup costs about what it skips. The time of the interpreter is in
-  the instructions themselves.
+- **A cache of decoded instructions makes the interpreter slower** (built and measured
+  2026-12-02; the patch is `.scratch/decoded-interpreter/` in Stratum). Every instruction was
+  decoded once into a 32-byte record and run from it; 65 536 records, found by address. It
+  passed every test and found the record in 95 % of the cases. On do86.dev the first terminal
+  of Lubuntu took 21 s instead of 14.6 s (six machines each, same moment). On one pinned core
+  of the development machine the same launch took 19 % more processor cycles: the decoding it
+  skips is 5.5 G cycles of 64 G, and the lookups cost 12.6 G, because a record is eight times
+  the size of its instruction and is not in the processor's cache. Records of one page side by
+  side cost 2 % more than no cache, and about the same as no cache on do86.dev. Only a small loop
+  gains (a Linux boot, 4 to 9 % fewer cycles). Decoding is about 10 of the 68 cycles of an
+  interpreted instruction; the rest is in the instructions themselves.
+- **Compare emulators with processor counters, not with a clock.** `perf stat -e cycles:u`
+  on a lab run that `taskset` holds on one core repeats within 1 %. Wall times on this machine
+  under load said the cache above was 17 % faster. On do86.dev, start the variants at the
+  same moment, a few machines each, for several rounds: 15 machines at once doubled the
+  times of some. For a profile with function names: `wasm-opt -O3 -g` on the unstripped
+  build, then `perf record` on Node with `--perf-basic-prof`.
 - **What was tried against the size of modules and dropped**: generated code that calls the
   emulator for every memory access instead of looking the address up first. Modules were
   28 % smaller and a terminal took 7 s instead of 5.5 under Node
