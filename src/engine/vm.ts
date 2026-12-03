@@ -7,7 +7,7 @@ import { statsFrom, type ClientMessage, type MachineState, type Stats } from "..
 import { Clock } from "./clock";
 import { Disk } from "./disk";
 import { Display } from "./display";
-import { Jit } from "./jit";
+import { Jit, type JitReport } from "./jit";
 import { Media, type ImageBucket } from "./media";
 import { Network } from "./network";
 import { exportSnapshot, SnapshotCopy, type SnapshotBucket, type SnapshotManifest } from "./snapshot";
@@ -796,6 +796,12 @@ export class Machine {
       await resume();
       await stopped;
     }
+  }
+
+  /** What the JIT did since the last call (see Jit.take). */
+  takeJit(): JitReport {
+    this.cpu.jit_report_all_ran_work();
+    return this.jit.take();
   }
 
   stats(): Stats {

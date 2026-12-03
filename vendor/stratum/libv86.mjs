@@ -9033,14 +9033,14 @@ CPU23.prototype.create_jit_imports = function() {
   jit_imports.m = this.wm.exports.memory;
   for (let name of Object.keys(this.wm.exports))
     name.startsWith("_") || name.startsWith("zstd") || name.endsWith("_js") || (jit_imports[name] = this.wm.exports[name]);
-  this.jit_imports = jit_imports;
+  this.jit_imports = jit_imports, this.jit_host_modules = [];
 };
 CPU23.prototype.wasm_patch = function() {
   let get_optional_import = (name) => this.wm.exports[name], get_import = (name) => {
     let f = get_optional_import(name);
     return console.assert(f, "Missing import: " + name), f;
   };
-  this.reset_cpu = get_import("reset_cpu"), this.getiopl = get_import("getiopl"), this.get_eflags = get_import("get_eflags"), this.handle_irqs = get_import("handle_irqs"), this.main_loop = get_import("main_loop"), this.set_jit_config = get_import("set_jit_config"), this.read8 = get_import("guest_read8"), this.read16 = get_import("guest_read16"), this.read32s = get_import("guest_read32s"), this.write8 = get_import("guest_write8"), this.write16 = get_import("guest_write16"), this.write32 = get_import("guest_write32"), this.in_mapped_range = get_import("in_mapped_range"), this.fpu_load_tag_word = get_import("fpu_load_tag_word"), this.fpu_load_status_word = get_import("fpu_load_status_word"), this.fpu_get_sti_f64 = get_import("fpu_get_sti_f64"), this.translate_address_system_read = get_import("translate_address_system_read_js"), this.get_seg_cs = get_import("get_seg_cs"), this.get_real_eip = get_import("get_real_eip"), this.clear_tlb = get_import("clear_tlb"), this.full_clear_tlb = get_import("full_clear_tlb"), this.update_state_flags = get_import("update_state_flags"), this.set_tsc = get_import("set_tsc"), this.store_current_tsc = get_import("store_current_tsc"), this.set_cpuid_level = get_import("set_cpuid_level"), this.device_raise_irq = get_import("device_raise_irq"), this.device_lower_irq = get_import("device_lower_irq"), this.apic_timer = get_import("apic_timer"), this.smp_init = get_import("smp_init"), this.smp_state_addr = get_import("smp_state_addr"), this.smp_state_size = get_import("smp_state_size"), this.jit_clear_cache = get_import("jit_clear_cache_js"), this.jit_dirty_cache = get_import("jit_dirty_cache"), this.codegen_finalize_finished = get_import("codegen_finalize_finished"), this.jit_unit_description = get_import("jit_unit_description"), this.allocate_memory = get_import("allocate_memory"), this.is_memory_zeroed = get_import("is_memory_zeroed"), this.ram_init = get_import("ram_init"), this.ram_host = get_import("ram_host"), this.ram_restore = get_import("ram_restore"), this.ram_stored_bitmap = get_import("ram_stored_bitmap"), this.ram_take_dirty = get_import("ram_take_dirty"), this.ram_dirty_list = get_import("ram_dirty_list"), this.ram_stats = get_import("ram_stats"), this.ram_writes_synced = get_import("ram_writes_synced"), this.ram_set_filling = get_import("ram_set_filling"), this.ram_resident_bitmap = get_import("ram_resident_bitmap"), this.set_main_loop_work = get_import("set_main_loop_work"), this.clock_begin = get_import("clock_begin"), this.clock_now = get_import("clock_now"), this.clock_end = get_import("clock_end"), this.get_interpreted_work = get_import("get_interpreted_work"), this.get_unavailable_work = get_import("get_unavailable_work"), this.svga_allocate_memory = get_import("svga_allocate_memory"), this.svga_allocate_dest_buffer = get_import("svga_allocate_dest_buffer"), this.svga_fill_pixel_buffer = get_import("svga_fill_pixel_buffer"), this.svga_fill_pixel_buffer_8bpp = get_import("svga_fill_pixel_buffer_8bpp"), this.svga_palette_get_ptr = get_import("svga_palette_get_ptr"), this.svga_mark_dirty = get_import("svga_mark_dirty"), this.svga_unsaved_bitmap = get_import("svga_unsaved_bitmap"), this.get_pic_addr_master = get_import("get_pic_addr_master"), this.get_pic_addr_slave = get_import("get_pic_addr_slave"), this.get_apic_addr = get_import("get_apic_addr"), this.get_ioapic_addr = get_import("get_ioapic_addr"), this.zstd_create_ctx = get_import("zstd_create_ctx"), this.zstd_get_src_ptr = get_import("zstd_get_src_ptr"), this.zstd_free_ctx = get_import("zstd_free_ctx"), this.zstd_read = get_import("zstd_read"), this.zstd_read_free = get_import("zstd_read_free");
+  this.reset_cpu = get_import("reset_cpu"), this.getiopl = get_import("getiopl"), this.get_eflags = get_import("get_eflags"), this.handle_irqs = get_import("handle_irqs"), this.main_loop = get_import("main_loop"), this.set_jit_config = get_import("set_jit_config"), this.read8 = get_import("guest_read8"), this.read16 = get_import("guest_read16"), this.read32s = get_import("guest_read32s"), this.write8 = get_import("guest_write8"), this.write16 = get_import("guest_write16"), this.write32 = get_import("guest_write32"), this.in_mapped_range = get_import("in_mapped_range"), this.fpu_load_tag_word = get_import("fpu_load_tag_word"), this.fpu_load_status_word = get_import("fpu_load_status_word"), this.fpu_get_sti_f64 = get_import("fpu_get_sti_f64"), this.translate_address_system_read = get_import("translate_address_system_read_js"), this.get_seg_cs = get_import("get_seg_cs"), this.get_real_eip = get_import("get_real_eip"), this.clear_tlb = get_import("clear_tlb"), this.full_clear_tlb = get_import("full_clear_tlb"), this.update_state_flags = get_import("update_state_flags"), this.set_tsc = get_import("set_tsc"), this.store_current_tsc = get_import("store_current_tsc"), this.set_cpuid_level = get_import("set_cpuid_level"), this.device_raise_irq = get_import("device_raise_irq"), this.device_lower_irq = get_import("device_lower_irq"), this.apic_timer = get_import("apic_timer"), this.smp_init = get_import("smp_init"), this.smp_state_addr = get_import("smp_state_addr"), this.smp_state_size = get_import("smp_state_size"), this.jit_clear_cache = get_import("jit_clear_cache_js"), this.jit_dirty_cache = get_import("jit_dirty_cache"), this.codegen_finalize_finished = get_import("codegen_finalize_finished"), this.jit_unit_description = get_import("jit_unit_description"), this.allocate_memory = get_import("allocate_memory"), this.is_memory_zeroed = get_import("is_memory_zeroed"), this.ram_init = get_import("ram_init"), this.ram_host = get_import("ram_host"), this.ram_restore = get_import("ram_restore"), this.ram_stored_bitmap = get_import("ram_stored_bitmap"), this.ram_take_dirty = get_import("ram_take_dirty"), this.ram_dirty_list = get_import("ram_dirty_list"), this.ram_stats = get_import("ram_stats"), this.ram_writes_synced = get_import("ram_writes_synced"), this.ram_set_filling = get_import("ram_set_filling"), this.ram_resident_bitmap = get_import("ram_resident_bitmap"), this.set_main_loop_work = get_import("set_main_loop_work"), this.clock_begin = get_import("clock_begin"), this.clock_now = get_import("clock_now"), this.clock_end = get_import("clock_end"), this.get_interpreted_work = get_import("get_interpreted_work"), this.get_unavailable_work = get_import("get_unavailable_work"), this.jit_take_ran_work = get_import("jit_take_ran_work"), this.svga_allocate_memory = get_import("svga_allocate_memory"), this.svga_allocate_dest_buffer = get_import("svga_allocate_dest_buffer"), this.svga_fill_pixel_buffer = get_import("svga_fill_pixel_buffer"), this.svga_fill_pixel_buffer_8bpp = get_import("svga_fill_pixel_buffer_8bpp"), this.svga_palette_get_ptr = get_import("svga_palette_get_ptr"), this.svga_mark_dirty = get_import("svga_mark_dirty"), this.svga_unsaved_bitmap = get_import("svga_unsaved_bitmap"), this.get_pic_addr_master = get_import("get_pic_addr_master"), this.get_pic_addr_slave = get_import("get_pic_addr_slave"), this.get_apic_addr = get_import("get_apic_addr"), this.get_ioapic_addr = get_import("get_ioapic_addr"), this.zstd_create_ctx = get_import("zstd_create_ctx"), this.zstd_get_src_ptr = get_import("zstd_get_src_ptr"), this.zstd_free_ctx = get_import("zstd_free_ctx"), this.zstd_read = get_import("zstd_read"), this.zstd_read_free = get_import("zstd_read_free");
 };
 CPU23.prototype.jit_force_generate = function(addr) {
   if (!this.jit_force_generate_unsafe) {
@@ -9049,12 +9049,23 @@ CPU23.prototype.jit_force_generate = function(addr) {
   this.jit_force_generate_unsafe(addr);
 };
 CPU23.prototype.jit_clear_func = function(index) {
-  index >= 0 && index < WASM_TABLE_SIZE, this.wm.wasm_table.set(index + WASM_TABLE_OFFSET, null);
+  index >= 0 && index < WASM_TABLE_SIZE, this.jit_report_ran_work(index), this.jit_host_modules[index] = void 0, this.wm.wasm_table.set(index + WASM_TABLE_OFFSET, null);
+};
+CPU23.prototype.jit_report_ran_work = function(index) {
+  let module2 = this.jit_host_modules[index];
+  if (module2) {
+    let instructions = this.jit_take_ran_work(index);
+    instructions > 0 && this.jit_modules.ran(module2, instructions);
+  }
+};
+CPU23.prototype.jit_report_all_ran_work = function() {
+  for (let i = 0; i < WASM_TABLE_SIZE; i++)
+    this.jit_report_ran_work(i);
 };
 CPU23.prototype.jit_clear_all_funcs = function() {
   let table = this.wm.wasm_table;
   for (let i = 0; i < WASM_TABLE_SIZE; i++)
-    table.set(WASM_TABLE_OFFSET + i, null);
+    this.jit_report_ran_work(i), this.jit_host_modules[i] = void 0, table.set(WASM_TABLE_OFFSET + i, null);
 };
 CPU23.prototype.get_state = function() {
   var state = [];
@@ -9418,11 +9429,11 @@ CPU23.prototype.codegen_finalize = function(wasm_table_index, start, state_flags
   ptr >>>= 0, len >>>= 0, wasm_table_index >= 0 && wasm_table_index < WASM_TABLE_SIZE;
   let code = new Uint8Array(this.wasm_memory.buffer, ptr, len);
   if (this.jit_modules) {
-    let unit = new Uint32Array(this.wasm_memory.buffer, this.jit_unit_description(), 4), entry_points = new Uint16Array(this.wasm_memory.buffer, unit.byteOffset + 16, unit[3]), module2 = this.jit_modules.find(code, unit[0], unit[1], entry_points, unit[2]);
+    let unit = new Uint32Array(this.wasm_memory.buffer, this.jit_unit_description(), 5), entry_points = new Uint16Array(this.wasm_memory.buffer, unit.byteOffset + 20, unit[3]), blocks = new Uint16Array(this.wasm_memory.buffer, unit.byteOffset + 20 + 2 * 4096, unit[4]), module2 = this.jit_modules.find(code, unit[0], unit[1], { entry_points, blocks }, unit[2]);
     if (!module2)
       return FINALIZE_UNAVAILABLE;
     let f = new WebAssembly.Instance(module2, { e: this.jit_imports }).exports.f;
-    return this.wm.wasm_table.set(wasm_table_index + WASM_TABLE_OFFSET, f), FINALIZE_DONE;
+    return this.wm.wasm_table.set(wasm_table_index + WASM_TABLE_OFFSET, f), this.jit_host_modules[wasm_table_index] = module2, FINALIZE_DONE;
   }
   let result = WebAssembly.instantiate(code, { e: this.jit_imports }).then((result2) => {
     let f = result2.instance.exports.f;
@@ -12524,12 +12535,19 @@ function V86(options) {
       2;
     },
     codegen_finalize: (wasm_table_index, start, state_flags, ptr, len) => cpu.codegen_finalize(wasm_table_index, start, state_flags, ptr, len),
-    jit_known_entry_points: (key_low, key_high, out, max) => {
-      let known = options.jit_modules && options.jit_modules.known_entry_points(key_low >>> 0, key_high >>> 0);
+    // The entry points and the blocks of the module that the host has for a page: how
+    // many of each, the entry points in the high half, and the offsets themselves at
+    // `out` if `max` of them fit there
+    jit_known_unit: (key_low, key_high, out, max) => {
+      let known = options.jit_modules && options.jit_modules.known_unit(key_low >>> 0, key_high >>> 0);
       if (!known)
         return 0;
-      let count = Math.min(known.length, max);
-      return new Uint16Array(wasm_memory.buffer, out, count).set(known.subarray(0, count)), count;
+      let { entry_points, blocks } = known;
+      if (entry_points.length + blocks.length <= max) {
+        let offsets = new Uint16Array(wasm_memory.buffer, out, entry_points.length + blocks.length);
+        offsets.set(entry_points), offsets.set(blocks, entry_points.length);
+      }
+      return entry_points.length << 16 | blocks.length;
     },
     jit_clear_func: (wasm_table_index) => cpu.jit_clear_func(wasm_table_index),
     jit_clear_all_funcs: () => cpu.jit_clear_all_funcs(),

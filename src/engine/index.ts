@@ -156,9 +156,9 @@ export class Engine extends DurableObject<Env> {
     };
   }
 
-  /** The modules that the JIT generated and could not run, and the hashes of those it ran. */
+  /** The modules that the JIT generated and could not run, and what the guest executed in each module. */
   takeJit(): JitReport {
-    return this.machine?.jit.take() ?? { units: [], used: [], interpreted: [] };
+    return this.machine?.takeJit() ?? { units: [], ran: [], interpreted: [] };
   }
 
   /** A browser attaches. */

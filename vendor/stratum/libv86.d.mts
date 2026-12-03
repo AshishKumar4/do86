@@ -40,6 +40,15 @@ export interface FillingRamStore extends RamStore {
   filled(): Promise<void> | null;
 }
 
+/**
+ * What the module of a page was generated from, as offsets in the page in rising order: where
+ * the page is entered, and where the blocks of the module begin.
+ */
+export interface JitUnitShape {
+  entry_points: Uint16Array;
+  blocks: Uint16Array;
+}
+
 /** Modules of the JIT that the host compiled earlier (src/rust/jit.rs). */
 export interface JitModules {
   /**
@@ -50,10 +59,13 @@ export interface JitModules {
     code: Uint8Array,
     keyLow: number,
     keyHigh: number,
-    entryPoints: Uint16Array,
+    shape: JitUnitShape,
     interpreted: number,
   ): WebAssembly.Module | undefined;
-  known_entry_points(keyLow: number, keyHigh: number): Uint16Array | undefined;
+  /** The shape of the module that the host has for a page. The same shape gives the same module. */
+  known_unit(keyLow: number, keyHigh: number): JitUnitShape | undefined;
+  /** A module that `find` returned has executed this many instructions since the host was last told. */
+  ran(module: WebAssembly.Module, instructions: number): void;
 }
 
 export interface ScreenLayer {
@@ -184,6 +196,8 @@ export interface CPU {
   get_interpreted_work(): number;
   /** Of those, the ones in pages whose compiled code the host did not have. */
   get_unavailable_work(): number;
+  /** Tells the host what each of its modules has executed (JitModules.ran). */
+  jit_report_all_ran_work(): void;
   /** Ends the run. Returns the work that the cpu did in it. */
   clock_end(): number;
   /** The store has made durable what it was given: eviction may give it more. */

@@ -18,12 +18,14 @@ import {
   NO_TALLY,
   needsOf,
   newestVersion,
+  nextTally,
   packKey,
   packModules,
   readPack,
   tallied,
   updatePack,
   withPackInMemory,
+  type Choice,
   type Needs,
   type Phase,
   type Tally,
@@ -58,13 +60,16 @@ const CHECKPOINT_SHARE = 0.1;
 /** A machine that nobody is connected to is saved and stopped after this long. */
 const UNATTENDED_MS = 60_000;
 /**
- * The engine is loaded again with new JIT modules when it has interpreted this many
- * instructions of code that it had generated a module for and could not run. That is about 4 s
- * of work, which is what loading costs: the machine is away for two seconds, and for two more
- * when the platform moves the new isolate some seconds later. Whoever pays the price of loading
- * when he has lost as much without it never pays more than twice the best. Each generation of
- * the engine waits half as long again, up to sixteen times: code that changes all the time is
- * not worth following.
+ * The engine is loaded again with other JIT modules when they would have saved it this many
+ * interpreted instructions (`Choice.gain`). That is about 4 s of work, which is what loading
+ * costs: the machine is away for two seconds, and for two more when the platform moves the new
+ * isolate some seconds later. Whoever pays the price of loading when he has lost as much
+ * without it never pays more than twice the best. Each generation of the engine waits half as
+ * long again, up to sixteen times: code that changes all the time is not worth following. The
+ * machine asks each time that it has interpreted as much of code that it had generated a
+ * module for and could not run. Until 2026-12-03 it loaded whenever it would get other
+ * modules: a busy guest with more code than an engine holds was loaded anew every minute or
+ * two without end (antiX: six times in ten minutes).
  */
 const RELOAD_AFTER_UNAVAILABLE = 200e6;
 /** A guest boots for this long, by its own clock. What it runs then is the code of a boot (see Phase). */
@@ -118,13 +123,13 @@ interface Stored {
 }
 
 /**
- * The names of two sets of JIT modules (`selection` in jit-pack.ts), from the last time that
- * the machine brought its modules to the pack: the set that its engine was loaded with, and
- * the set that an engine would get then. Kept in the object as `jit-candidate`.
+ * From the last time that the machine brought its modules to the pack: the set of JIT modules
+ * that its engine was loaded with (`selection` in jit-pack.ts), and the set that an engine
+ * would get then. Kept in the object as `jit-choice`.
  */
 interface Candidate {
   loaded: string;
-  wouldLoad: string;
+  next: Choice;
 }
 
 export interface MachineInfo {
@@ -255,7 +260,7 @@ export class MachineDO extends DurableObject<Env> {
           return this.started();
         case "optimize":
           await this.collectJit(stored);
-          if (!this.gains()) break;
+          if (!this.wouldChange()) break;
           if (this.running) {
             // The alarm loads the engine again (`tend`), in a slice that begins now
             this.reloadWantedSince = Number.NEGATIVE_INFINITY;
@@ -476,8 +481,8 @@ export class MachineDO extends DurableObject<Env> {
       now = { ...this.machine, booted: snapshot !== null };
       this.ctx.storage.kv.put<Stored>("machine", now);
     }
-    // The engine is loaded anew here in any case. If it would get other modules than it had,
-    // it gets them: that saves the reload that `tend` would make
+    // The engine is loaded anew here in any case. If other modules are worth loading it for,
+    // it gets them now: that saves the reload that `tend` would make
     if (now.pack !== undefined && this.gains()) now = this.nextGeneration(now);
     if (now.pack === undefined) {
       now = { ...now, pack: await newestVersion(this.env.BUCKET, key), phase: this.phase(now) };
@@ -568,9 +573,20 @@ export class MachineDO extends DurableObject<Env> {
   }
 
   /** Whether an engine that is loaded now gets other modules than the one that the machine has. */
+  /** An engine that is loaded now gets other modules than the one in use has. */
+  private wouldChange(): boolean {
+    const candidate = this.ctx.storage.kv.get<Candidate>("jit-choice");
+    return candidate !== undefined && candidate.next.modules !== candidate.loaded;
+  }
+
+  /**
+   * The other modules are worth an engine of its own: with them, the guest would have run as
+   * compiled code what loading costs, on balance. A guest that needs more code than an engine
+   * holds misses some of it with any choice, and gains nothing from another one.
+   */
   private gains(): boolean {
-    const candidate = this.ctx.storage.kv.get<Candidate>("jit-candidate");
-    return candidate !== undefined && candidate.wouldLoad !== candidate.loaded;
+    const candidate = this.ctx.storage.kv.get<Candidate>("jit-choice");
+    return this.wouldChange() && candidate !== undefined && candidate.next.gain >= reloadAfterUnavailable(this.machine.generation);
   }
 
   /**
@@ -578,11 +594,11 @@ export class MachineDO extends DurableObject<Env> {
    * with what the machine needed until now (`jit-needs`).
    */
   private nextGeneration(stored: Stored): Stored {
-    const needs = needsOf(this.ctx.storage.kv.get<Tally>("jit-tally") ?? NO_TALLY);
+    const needs = needsOf(this.ctx.storage.kv.get<Tally>("jit-demand") ?? NO_TALLY);
     const next = { ...stored, generation: stored.generation + 1, pack: undefined };
-    this.ctx.storage.kv.put<Tally>("jit-tally", { needs, seen: [] });
+    this.ctx.storage.kv.put<Tally>("jit-demand", nextTally(needs));
     this.ctx.storage.kv.put<GenerationNeeds>("jit-needs", { generation: next.generation, needs });
-    this.ctx.storage.kv.delete("jit-candidate");
+    this.ctx.storage.kv.delete("jit-choice");
     this.ctx.storage.kv.delete("jit-memory-ends");
     this.ctx.storage.kv.put<Stored>("machine", next);
     return next;
@@ -659,7 +675,7 @@ export class MachineDO extends DurableObject<Env> {
     // The machine runs as well without the modules that are lost here
     await this.collectJit(stored).catch((error: Error) => console.error(`Collecting JIT modules failed: ${error.message}`));
     await this.unload(stored, "stopped", "Saved. Reconnect to resume.");
-    if (this.gains()) this.nextGeneration(this.machine);
+    if (this.wouldChange()) this.nextGeneration(this.machine);
     else this.keepPack(undefined);
     this.reloadWantedSince = null;
   }
@@ -700,11 +716,11 @@ export class MachineDO extends DurableObject<Env> {
     if (!this.running) return;
     const engine = this.engine(stored);
     const report = await engine.takeJit();
-    if (report.units.length + report.used.length + report.interpreted.length === 0) return;
-    const tally = tallied(this.ctx.storage.kv.get<Tally>("jit-tally") ?? NO_TALLY, report);
-    this.ctx.storage.kv.put<Tally>("jit-tally", tally);
-    // What a guest misses before it has booted is the code of its boot
-    const wouldLoad = await updatePack(this.env.BUCKET, await packKey(stored.spec), report, this.phase(this.machine), needsOf(tally), this.reader);
-    this.ctx.storage.kv.put<Candidate>("jit-candidate", { loaded: (await engine.report()).jitSelection, wouldLoad });
+    if (report.units.length + report.ran.length + report.interpreted.length === 0) return;
+    const tally = tallied(this.ctx.storage.kv.get<Tally>("jit-demand") ?? NO_TALLY, report);
+    this.ctx.storage.kv.put<Tally>("jit-demand", tally);
+    // What a guest executes before it has booted is the code of its boot
+    const next = await updatePack(this.env.BUCKET, await packKey(stored.spec), report, this.phase(this.machine), tally, this.reader);
+    this.ctx.storage.kv.put<Candidate>("jit-choice", { loaded: (await engine.report()).jitSelection, next });
   }
 }

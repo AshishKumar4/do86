@@ -65,15 +65,18 @@ const indexEntry = z.object({
   keyLow: z.number(),
   keyHigh: z.number(),
   entryPoints: z.array(z.number()),
+  /** Where the blocks of the module begin in its page: with the entry points, what it is generated from again. */
+  blocks: z.array(z.number()),
   length: z.number(),
   /**
-   * What the module is worth to a machine that runs: the instructions that such machines
-   * interpreted because they did not have it loaded. It fades with time (WORK_HALF_LIFE_MS).
+   * What the module is worth to a machine that runs: the instructions that the guests of such
+   * machines executed in its code, in the module or interpreted for lack of it. It fades with
+   * time (WORK_HALF_LIFE_MS).
    */
   work: z.number(),
   /**
-   * The most instructions that an engine interpreted for lack of the module while its machine
-   * booted. It does not fade: a boot runs the same code every time, and runs it once.
+   * The most instructions that a guest executed in its code with one engine while it booted.
+   * It does not fade: a boot runs the same code every time, and runs it once.
    */
   boot: z.number().default(0),
   /**
@@ -99,48 +102,72 @@ export const NO_PACK = "none";
 export type Phase = "boot" | "run";
 
 /**
- * What one machine needed of late, by the hash of the module: the instructions that it
- * interpreted for lack of the module, or 0 for a loaded module that it ran.
+ * What one machine needed of late, by the hash of the module: the instructions that the guest
+ * executed in the code of the module, whether the module ran or the code was interpreted for
+ * lack of it.
  */
 export type Needs = Array<[hash: string, instructions: number]>;
-/** The needs of a machine while an engine runs it. `seen`: what that engine ran or missed. */
+/**
+ * The needs of a machine while an engine runs it: what it needed before this engine, and what
+ * the guest executed with this engine, in loaded modules (`ran`) and for lack of a module
+ * (`missed`).
+ */
 export interface Tally {
-  needs: Needs;
-  seen: string[];
+  before: Needs;
+  ran: Needs;
+  missed: Needs;
 }
-export const NO_TALLY: Tally = { needs: [], seen: [] };
-/** A machine remembers this many modules, the ones that it missed most. */
+export const NO_TALLY: Tally = { before: [], ran: [], missed: [] };
+/** A machine remembers this many modules, the ones that it needed most. */
 const NEEDS_MAX = 1500;
-/** What an engine neither ran nor missed is needed half as much by the next, and forgotten under NEED_MIN instructions. */
-const NOT_SEEN = 0.5;
+/** What a machine needed counts half with every engine after, and is forgotten under NEED_MIN instructions. */
+const AGED = 0.5;
 const NEED_MIN = 100_000;
 
 const mostNeeded = (a: Needs[number], b: Needs[number]) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1);
 
+function added(needs: Needs, work: JitReport["ran"]): Needs {
+  const sum = new Map(needs);
+  for (const { hash, instructions } of work) sum.set(hash, (sum.get(hash) ?? 0) + instructions);
+  return [...sum];
+}
+
 /** The tally with the report of the engine in it. */
 export function tallied(tally: Tally, report: JitReport): Tally {
-  const needs = new Map(tally.needs);
-  const seen = new Set(tally.seen);
-  for (const hash of report.used) {
-    needs.set(hash, needs.get(hash) ?? 0);
-    seen.add(hash);
-  }
-  for (const { hash, instructions } of report.interpreted) {
-    needs.set(hash, (needs.get(hash) ?? 0) + instructions);
-    seen.add(hash);
-  }
-  const kept = [...needs].sort(mostNeeded).slice(0, NEEDS_MAX);
-  return { needs: kept, seen: kept.map(([hash]) => hash).filter((hash) => seen.has(hash)) };
+  return { before: tally.before, ran: added(tally.ran, report.ran), missed: added(tally.missed, report.interpreted) };
 }
 
 /** The needs that the next engine of the machine is loaded with. */
 export function needsOf(tally: Tally): Needs {
-  const seen = new Set(tally.seen);
-  return tally.needs
-    .map(([hash, instructions]): Needs[number] => [hash, seen.has(hash) ? instructions : instructions * NOT_SEEN])
-    .filter(([hash, instructions]) => seen.has(hash) || instructions >= NEED_MIN)
-    .sort(mostNeeded);
+  const sum = new Map(tally.before);
+  for (const [hash, instructions] of [...tally.ran, ...tally.missed]) sum.set(hash, (sum.get(hash) ?? 0) + instructions);
+  return [...sum]
+    .filter(([, instructions]) => instructions >= NEED_MIN)
+    .sort(mostNeeded)
+    .slice(0, NEEDS_MAX);
 }
+
+/** The tally of the engine that is loaded with these needs. */
+export function nextTally(needs: Needs): Tally {
+  return { before: needs.map(([hash, instructions]): Needs[number] => [hash, instructions * AGED]), ran: [], missed: [] };
+}
+
+/**
+ * What an engine of the machine would load now, and what loading it would gain: the
+ * instructions that the engine in use interpreted for lack of modules that the next would
+ * have, less what it ran in modules that the next would not have.
+ */
+export interface Choice {
+  /** See `selection`. */
+  modules: string;
+  gain: number;
+}
+
+/**
+ * What a pack says of a module. Until 2026-12-03 it had no list of blocks: a module was all
+ * the code that its entry points reach. A pack of another form is another pack.
+ */
+const PACK_FORM = 2;
 
 async function sha256(data: Uint8Array | string): Promise<string> {
   const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
@@ -158,7 +185,7 @@ async function sha256(data: Uint8Array | string): Promise<string> {
  */
 export async function packKey(spec: MachineSpec): Promise<string> {
   const media = [spec.floppy, spec.cdrom, spec.disk, spec.sata, spec.kernel];
-  return `jit/${await sha256(JSON.stringify(media))}`;
+  return `jit/${await sha256(JSON.stringify([PACK_FORM, ...media]))}`;
 }
 
 const newestKey = (key: string) => `${key}/newest.json`;
@@ -312,15 +339,14 @@ function retained<Unit extends IndexEntry>(units: Unit[]): Unit[] {
  * the modules that an engine of the machine would load from it now (see `selection`). Other
  * machines update the same pack: an update that loses against one is made again.
  */
-export function updatePack(bucket: R2Bucket, key: string, report: JitReport, phase: Phase, needs: Needs, reader: Reader): Promise<string> {
-  return withPackInMemory(() => updated(bucket, key, report, phase, needs, reader));
+export function updatePack(bucket: R2Bucket, key: string, report: JitReport, phase: Phase, tally: Tally, reader: Reader): Promise<Choice> {
+  return withPackInMemory(() => updated(bucket, key, report, phase, tally, reader));
 }
 
-async function updated(bucket: R2Bucket, key: string, report: JitReport, phase: Phase, needs: Needs, reader: Reader): Promise<string> {
+async function updated(bucket: R2Bucket, key: string, report: JitReport, phase: Phase, tally: Tally, reader: Reader): Promise<Choice> {
   const hashed = await Promise.all(report.units.map(async (unit) => ({ unit, hash: await sha256(unit.code) })));
-  const used = new Set(report.used);
   // By the hash that the engine computed. It decides what a module is worth, never what it is
-  const interpreted = new Map(report.interpreted.map((missed) => [missed.hash, missed]));
+  const executed = new Map([...report.ran, ...report.interpreted].map((work) => [work.hash, work]));
 
   for (let attempt = 0; attempt < UPDATE_ATTEMPTS; attempt++) {
     const head = await readNewest(bucket, key);
@@ -342,6 +368,7 @@ async function updated(bucket: R2Bucket, key: string, report: JitReport, phase: 
         keyLow: unit.keyLow,
         keyHigh: unit.keyHigh,
         entryPoints: unit.entryPoints,
+        blocks: unit.blocks,
         length: unit.code.length,
         work: Math.max(0, ...siblings.map((sibling) => sibling.work)),
         boot: Math.max(0, ...siblings.map((sibling) => sibling.boot)),
@@ -351,13 +378,13 @@ async function updated(bucket: R2Bucket, key: string, report: JitReport, phase: 
       byHash.set(hash, fresh);
       bySource.set(source(fresh), [...siblings, fresh]);
     }
-    const needed = (unit: IndexEntry) => used.has(unit.hash) || interpreted.has(unit.hash);
+    const needed = (unit: IndexEntry) => executed.has(unit.hash);
     for (const unit of byHash.values()) {
-      const missed = interpreted.get(unit.hash);
-      if (missed === undefined) continue;
+      const work = executed.get(unit.hash);
+      if (work === undefined) continue;
       // The code of a boot runs once: it is worth nothing to a machine that has booted
-      if (phase === "boot") unit.boot = Math.max(unit.boot, missed.total);
-      else unit.work += missed.instructions;
+      if (phase === "boot") unit.boot = Math.max(unit.boot, work.total);
+      else unit.work += work.instructions;
     }
     for (const siblings of bySource.values()) {
       const one = siblings.some(needed);
@@ -379,7 +406,13 @@ async function updated(bucket: R2Bucket, key: string, report: JitReport, phase: 
     if (await bucket.put(newestKey(key), JSON.stringify(pointer), { onlyIf })) {
       const gone = before.filter((old) => !superseded.includes(old));
       if (gone.length > 0) await bucket.delete(gone.map((old) => versionKey(key, old.version)));
-      return selection(loadedUnits(kept, phase, needs));
+      const next = new Set(loadedUnits(kept, phase, needsOf(tally)).map((unit) => unit.hash));
+      const sum = (needs: Needs, counts: (hash: string) => boolean) =>
+        needs.reduce((all, [hash, instructions]) => all + (counts(hash) ? instructions : 0), 0);
+      return {
+        modules: await selection([...next]),
+        gain: sum(tally.missed, (hash) => next.has(hash)) - sum(tally.ran, (hash) => !next.has(hash)),
+      };
     }
     await bucket.delete(versionKey(key, version));
   }
@@ -388,17 +421,16 @@ async function updated(bucket: R2Bucket, key: string, report: JitReport, phase: 
 
 /**
  * The modules of a pack that an engine loads, as many as fit: for a machine that boots, the code
- * of a boot; then what the machine itself needs, by the instructions that it interpreted for
- * lack of the module, or for one that it only ran, by what the module is worth in general;
- * then what is worth most in general. Of the modules of one page, one: the engine names the
- * emulator one set of entry points for a page. A machine that boots gets no module that was
- * passed over.
+ * of a boot; then what the machine itself needs, by the instructions that its guest executed
+ * in the code of the module; then what is worth most in general. Of the modules of one page,
+ * one: the engine names the emulator one set of entry points for a page. A machine that boots
+ * gets no module that was passed over.
  */
 function loadedUnits<Unit extends IndexEntry>(units: Unit[], phase: Phase, needs: Needs): Unit[] {
   const eligible = phase === "boot" ? units.filter((unit) => !passedOver(unit)) : units;
   const forBoot = phase === "boot" ? eligible.filter((unit) => unit.boot > 0).sort(byBoot) : [];
   const needed = new Map(needs);
-  const worth = (unit: Unit) => (needed.get(unit.hash) || unit.work) / unit.length;
+  const worth = (unit: Unit) => (needed.get(unit.hash) ?? 0) / unit.length;
   const own = eligible.filter((unit) => needed.has(unit.hash)).sort((a, b) => worth(b) - worth(a) || (a.hash < b.hash ? -1 : 1));
   const loaded = chosen(
     [
@@ -413,8 +445,8 @@ function loadedUnits<Unit extends IndexEntry>(units: Unit[], phase: Phase, needs
 }
 
 /** A name for a set of modules: an engine that is loaded with the same set runs the same code. */
-async function selection(units: IndexEntry[]): Promise<string> {
-  return (await sha256(units.map((unit) => unit.hash).join())).slice(0, 32);
+async function selection(hashes: string[]): Promise<string> {
+  return (await sha256(hashes.toSorted().join())).slice(0, 32);
 }
 
 /** The modules of a pack as modules of the engine, for a machine with these needs: ./jit-modules.js and what it imports. */
@@ -430,14 +462,14 @@ export async function packModules(pack: Pack, phase: Phase, needs: Needs): Promi
     entries.push(`["${unit.hash}", { module: m${i}, bytes: ${unit.length} }]`);
   });
 
-  const entryPoints = units.map((unit) => [unit.keyLow, unit.keyHigh, unit.entryPoints]);
+  const shapes = units.map((unit) => [unit.keyLow, unit.keyHigh, unit.entryPoints, unit.blocks]);
   modules["jit-modules.js"] = {
     js: [
       ...imports,
       `export const modules = new Map([${entries.join(",")}]);`,
-      `export const entryPoints = ${JSON.stringify(entryPoints)};`,
+      `export const shapes = ${JSON.stringify(shapes)};`,
       `export const bytes = ${units.reduce((sum, unit) => sum + unit.length, 0)};`,
-      `export const selection = "${await selection(units)}";`,
+      `export const selection = "${await selection(units.map((unit) => unit.hash))}";`,
     ].join("\n"),
   };
   return modules;
